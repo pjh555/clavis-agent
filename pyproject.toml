@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clavis-agent"
+version = "0.1.0"
+description = "Clavis local desktop agent: AIF runtime, capability registry and HTTP daemon"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+  "numpy",
+  "opencv-python-headless",
+  "Pillow",
+  "pypdf",
+  "reportlab",
+  "websockets",
+  "xlrd",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[tool.setuptools]
+scripts = ["clavis-agentd.py"]
+
+[tool.setuptools.packages.find]
+include = ["aif*"]

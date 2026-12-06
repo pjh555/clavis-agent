@@ -1,0 +1,25 @@
+{
+  "generated_at": "2026-11-24",
+  "scenarios": {
+    "list_windows": {"ok": true, "steps": 1},
+    "focus_window": {"ok": true, "steps": 1},
+    "open_url": {"ok": true, "steps": 1},
+    "read_url": {"ok": true, "steps": 1},
+    "web_search": {"ok": true, "steps": 1},
+    "get_clipboard": {"ok": true, "steps": 1},
+    "set_clipboard": {"ok": true, "steps": 1},
+    "android_activity": {"ok": true, "steps": 1},
+    "android_ui_dump": {"ok": true, "steps": 1},
+    "android_tap": {"ok": true, "steps": 1},
+    "send_file": {"ok": true, "steps": 1},
+    "create_document": {"ok": true, "steps": 1},
+    "office_insert": {"ok": true, "steps": 1},
+    "read_attachment": {"ok": true, "steps": 1},
+    "tts": {"ok": true, "steps": 1},
+    "open_then_focus": {"ok": true, "steps": 2},
+    "expected_failure": {"ok": true, "steps": 1},
+    "forbidden_not_called": {"ok": true, "steps": 1},
+    "noop": {"ok": true, "steps": 1},
+    "verified_chain": {"ok": true, "steps": 2}
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "cases": [
+    {"id": "android_home", "goal": "回到手机桌面", "backend": "android", "safe": true, "max_seconds": 30, "tags": ["navigation"]},
+    {"id": "open_settings", "goal": "打开设置", "backend": "android", "safe": true, "max_seconds": 45, "tags": ["launch"]},
+    {"id": "close_dialog", "goal": "关闭公告", "backend": "android", "max_seconds": 45, "tags": ["dialog"]},
+    {"id": "start_game", "goal": "开始游戏", "backend": "android", "allow_approval": true, "max_seconds": 60, "tags": ["game"]},
+    {"id": "desktop_open_url", "goal": "打开 https://example.com", "backend": "desktop", "safe": true, "max_seconds": 30, "tags": ["desktop"]}
+  ]
+}

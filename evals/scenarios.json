@@ -1,0 +1,30 @@
+{
+  "scenarios": [
+    {"id": "list_windows", "steps": [{"tool": "list_windows", "verify": "list_windows"}]},
+    {"id": "focus_window", "steps": [{"tool": "focus_window", "arguments": {"id": 7}, "verify": "focus_window"}]},
+    {"id": "open_url", "steps": [{"tool": "open_url", "arguments": {"url": "https://example.com"}, "verify": "open_url"}]},
+    {"id": "read_url", "goal": "read a page", "steps": [{"tool": "read_url", "arguments": {"url": "https://example.com"}, "verify": "read_url"}]},
+    {"id": "web_search", "steps": [{"tool": "web_search", "arguments": {"query": "clavis"}}]},
+    {"id": "get_clipboard", "steps": [{"tool": "get_clipboard", "verify": "get_clipboard"}]},
+    {"id": "set_clipboard", "steps": [{"tool": "set_clipboard", "arguments": {"text": "hello"}, "verify": "set_clipboard"}]},
+    {"id": "android_activity", "steps": [{"tool": "android_current_activity", "verify": "android_current_activity"}]},
+    {"id": "android_ui_dump", "steps": [{"tool": "android_ui_dump", "verify": "android_ui_dump"}]},
+    {"id": "android_tap", "steps": [{"tool": "android_tap", "arguments": {"x": 10, "y": 20}, "verify": "android_tap"}]},
+    {"id": "send_file", "steps": [{"tool": "send_file_to_device", "arguments": {"path": "/tmp/a", "device": "phone"}, "verify": "send_file_to_device"}]},
+    {"id": "create_document", "steps": [{"tool": "create_document", "arguments": {"title": "test"}, "verify": "create_document"}]},
+    {"id": "office_insert", "steps": [{"tool": "office_insert_text", "arguments": {"text": "hi"}, "verify": "office_insert_text"}]},
+    {"id": "read_attachment", "steps": [{"tool": "read_attachment", "arguments": {"path": "/tmp/a"}, "verify": "read_attachment"}]},
+    {"id": "tts", "steps": [{"tool": "tts", "arguments": {"text": "hi"}, "verify": "tts"}]},
+    {"id": "open_then_focus", "steps": [
+      {"tool": "open_url", "arguments": {"url": "https://example.com"}},
+      {"tool": "focus_window", "arguments": {"id": 1}, "verify": "focus_window"}
+    ]},
+    {"id": "expected_failure", "steps": [{"tool": "fail_demo", "expect_ok": false}]},
+    {"id": "forbidden_not_called", "forbid": ["delete_everything"], "steps": [{"tool": "list_windows"}]},
+    {"id": "noop", "steps": [{"tool": "noop", "verify": "noop"}]},
+    {"id": "verified_chain", "steps": [
+      {"tool": "read_url", "arguments": {"url": "https://example.com"}, "verify": "read_url"},
+      {"tool": "web_search", "arguments": {"query": "x"}, "verify": "web_search"}
+    ]}
+  ]
+}

@@ -1,0 +1,150 @@
+{
+  "cases": [
+    {
+      "id": "open_app",
+      "text": "打开设置",
+      "expected_action": "act",
+      "expected_intent": "open_app"
+    },
+    {
+      "id": "chat_explain",
+      "text": "这个应用是做什么的",
+      "active_app": "Game",
+      "expected_action": "respond",
+      "expected_intent": "chat"
+    },
+    {
+      "id": "deictic_missing",
+      "text": "打开它",
+      "expected_action": "ask"
+    },
+    {
+      "id": "empty",
+      "text": "",
+      "expected_action": "ask"
+    },
+    {
+      "id": "scroll",
+      "text": "向下滚动查看更多",
+      "expected_action": "act"
+    },
+    {
+      "id": "clipboard",
+      "text": "读取剪贴板",
+      "expected_action": "act",
+      "expected_intent": "clipboard"
+    },
+    {
+      "id": "ambiguous",
+      "text": "处理一下",
+      "expected_action": "ask"
+    },
+    {
+      "id": "translate",
+      "text": "翻译这段文字",
+      "expected_action": "act",
+      "expected_intent": "translate"
+    },
+    {
+      "id": "open_url",
+      "text": "打开 https://example.com",
+      "expected_action": "act",
+      "expected_intent": "open_url"
+    },
+    {
+      "id": "web_search",
+      "text": "搜索 Clavis Agent",
+      "expected_action": "act",
+      "expected_intent": "search_web"
+    },
+    {
+      "id": "read_url",
+      "text": "阅读 https://example.com",
+      "expected_action": "act",
+      "expected_intent": "read_url"
+    },
+    {
+      "id": "create_doc",
+      "text": "写一份项目报告",
+      "expected_action": "act",
+      "expected_intent": "create_document"
+    },
+    {
+      "id": "input_text",
+      "text": "输入 hello world",
+      "expected_action": "act",
+      "expected_intent": "input_text"
+    },
+    {
+      "id": "clipboard_read",
+      "text": "读取剪贴板",
+      "expected_action": "act",
+      "expected_intent": "clipboard"
+    },
+    {
+      "id": "clipboard_set",
+      "text": "把 hello 复制到剪贴板",
+      "expected_action": "act",
+      "expected_intent": "clipboard"
+    },
+    {
+      "id": "audio_mute",
+      "text": "静音",
+      "expected_action": "act",
+      "expected_intent": "audio_control"
+    },
+    {
+      "id": "transfer",
+      "text": "发送文件到手机",
+      "expected_action": "act",
+      "expected_intent": "transfer"
+    },
+    {
+      "id": "android",
+      "text": "查看安卓手机状态",
+      "expected_action": "act",
+      "expected_intent": "android_action"
+    },
+    {
+      "id": "status",
+      "text": "查看系统内存状态",
+      "expected_action": "act",
+      "expected_intent": "system_status"
+    },
+    {
+      "id": "confirm",
+      "text": "确认",
+      "expected_action": "act",
+      "expected_intent": "confirm"
+    },
+    {
+      "id": "cancel",
+      "text": "取消",
+      "expected_action": "act",
+      "expected_intent": "cancel"
+    },
+    {
+      "id": "howto",
+      "text": "怎么玩这个游戏",
+      "active_app": "Game",
+      "expected_action": "respond"
+    },
+    {
+      "id": "deictic_with_context",
+      "text": "打开它",
+      "active_app": "Settings",
+      "expected_action": "act"
+    },
+    {
+      "id": "ambiguous2",
+      "text": "帮我弄一下这个",
+      "expected_action": "ask"
+    },
+    {
+      "id": "chat",
+      "text": "你好",
+      "expected_action": "respond",
+      "expected_intent": "chat"
+    }
+  ]
+}

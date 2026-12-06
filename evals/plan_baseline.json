@@ -1,0 +1,10 @@
+{
+  "scenarios": {
+    "basic": {"ok": true, "steps": 2},
+    "forbidden": {"ok": false, "steps": 1},
+    "invoice-deliverable": {"ok": true, "steps": 3},
+    "invoice-wrong-total": {"ok": true, "steps": 3},
+    "invoice-contract": {"ok": true, "steps": 2},
+    "invoice-contract-missing-tax": {"ok": true, "steps": 2}
+  }
+}

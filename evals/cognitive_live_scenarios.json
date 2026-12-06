@@ -1,0 +1,155 @@
+{
+  "cases": [
+    {
+      "id": "chat",
+      "prompt": "你好，介绍一下你能做什么",
+      "expected_substring": "",
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "read_clipboard",
+      "prompt": "读取剪贴板",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "get_clipboard"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "list_windows",
+      "prompt": "列出当前打开的窗口",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "list_windows"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "list_apps",
+      "prompt": "列出已安装的应用",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "list_installed_apps",
+        "android_list_apps"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "list_audio",
+      "prompt": "列出音频设备",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "list_audio_devices"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "screenshot",
+      "prompt": "截屏",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "capture_screen",
+        "analyze_image"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "translate",
+      "prompt": "翻译 hello world",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "translate_text"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "open_url",
+      "prompt": "打开 https://example.com",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "open_url"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "status",
+      "prompt": "读取系统状态",
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "focused_text",
+      "prompt": "读取当前窗口文字",
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "list_monitors",
+      "prompt": "列出显示器",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "list_monitors"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "list_transfer",
+      "prompt": "列出可传输设备",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "list_transfer_devices"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "read_url",
+      "prompt": "阅读 https://example.com",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "read_url"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "web_search",
+      "prompt": "搜索 Clavis Agent",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "web_search"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    },
+    {
+      "id": "translate2",
+      "prompt": "翻译 good morning",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "translate_text"
+      ],
+      "max_seconds": 60,
+      "tier": "fast"
+    },
+    {
+      "id": "android_activity",
+      "prompt": "查看安卓当前应用",
+      "expected_status": "succeeded",
+      "allowed_tools": [
+        "android_current_activity"
+      ],
+      "max_seconds": 180,
+      "tier": "slow"
+    }
+  ]
+}

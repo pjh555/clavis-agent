@@ -1,0 +1,321 @@
+// Aether Interaction Protocol (AIP) v1
+//
+// Canonical wire IDL.  The Python reference types in `protocol.py` use the
+// same field names; the C++20 core will generate from this file.
+syntax = "proto3";
+
+package aether.aip.v1;
+
+option go_package = "github.com/aether/aip/gen/go/aipv1";
+option cc_enable_arenas = true;
+
+enum Modality {
+  MODALITY_UNSPECIFIED = 0;
+  TOUCH = 1;
+  POINTER = 2;
+  KEYBOARD = 3;
+  VOICE = 4;
+  GESTURE = 5;
+  GAZE = 6;
+  HEAD_POSE = 7;
+  SPATIAL = 8;
+  SYSTEM = 9;
+}
+
+enum CoordinateSpace {
+  COORDINATE_SPACE_UNSPECIFIED = 0;
+  SCREEN = 1;
+  DESKTOP_LOGICAL = 2;
+  IMAGE_PIXEL = 3;
+  NORMALIZED = 4;
+  GAZE_RAY = 5;
+  DEVICE = 6;
+  WORLD = 7;
+  NDC = 8;
+}
+
+enum IntentKind {
+  INTENT_KIND_UNSPECIFIED = 0;
+  CHAT = 1;
+  OPEN_APP = 2;
+  OPEN_URL = 3;
+  SEARCH_WEB = 4;
+  READ_URL = 5;
+  CREATE_DOCUMENT = 6;
+  CONTROL_WINDOW = 7;
+  INPUT_TEXT = 8;
+  CLIPBOARD = 9;
+  AUDIO_CONTROL = 10;
+  ANDROID_ACTION = 11;
+  DELEGATE_AGENT = 12;
+  SYSTEM_STATUS = 13;
+  CONFIRM = 14;
+  CANCEL = 15;
+  UNKNOWN = 16;
+  TRANSLATE = 17;
+  TRANSFER = 18;
+}
+
+enum TaskStatus {
+  TASK_STATUS_UNSPECIFIED = 0;
+  CREATED = 1;
+  PLANNING = 2;
+  WAITING_CONFIRMATION = 3;
+  RUNNING = 4;
+  PAUSED = 5;
+  SUCCEEDED = 6;
+  FAILED = 7;
+  CANCELLED = 8;
+  WAITING_CONTRACT_REVIEW = 9;
+}
+
+enum StepStatus {
+  STEP_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  STEP_RUNNING = 2;
+  STEP_SUCCEEDED = 3;
+  STEP_FAILED = 4;
+  SKIPPED = 5;
+  STEP_CANCELLED = 6;
+}
+
+enum RiskLevel {
+  RISK_LEVEL_UNSPECIFIED = 0;
+  NONE = 1;
+  LOW = 2;
+  MEDIUM = 3;
+  HIGH = 4;
+}
+
+enum FeedbackChannel {
+  FEEDBACK_CHANNEL_UNSPECIFIED = 0;
+  TEXT = 1;
+  SPEECH = 2;
+  VISUAL = 3;
+  HAPTIC = 4;
+  SILENT = 5;
+}
+
+enum TerminalKind {
+  TERMINAL_KIND_UNSPECIFIED = 0;
+  DESKTOP = 1;
+  TERMINAL_TOUCH = 2;
+  MOBILE = 3;
+  XR = 4;
+  AUTOMOTIVE = 5;
+  ROBOTICS = 6;
+  HEADLESS = 7;
+}
+
+message Transform {
+  // Row-major 4x4 homogeneous matrix.
+  repeated float matrix = 1 [packed = true];
+}
+
+message Bounds {
+  float x = 1;
+  float y = 2;
+  float width = 3;
+  float height = 4;
+  CoordinateSpace space = 5;
+}
+
+message Pose {
+  repeated float position = 1 [packed = true];     // x, y, z
+  repeated float orientation = 2 [packed = true];  // x, y, z, w
+  CoordinateSpace space = 3;
+  Transform transform = 4;
+}
+
+message TouchEvent {
+  float x = 1;
+  float y = 2;
+  CoordinateSpace space = 3;
+  string gesture = 4;
+  float pressure = 5;
+  uint32 pointers = 6;
+}
+
+message PointerEvent {
+  float x = 1;
+  float y = 2;
+  CoordinateSpace space = 3;
+  string button = 4;
+  string action = 5;
+  uint32 clicks = 6;
+}
+
+message KeyboardEvent {
+  string text = 1;
+  string key = 2;
+  repeated string modifiers = 3;
+}
+
+message VoiceEvent {
+  string transcript = 1;
+  string language = 2;
+  bool is_final = 3;
+  string audio_path = 4;
+  uint32 duration_ms = 5;
+}
+
+message GazeEvent {
+  float x = 1;
+  float y = 2;
+  CoordinateSpace space = 3;
+  repeated float origin = 4 [packed = true];
+  repeated float direction = 5 [packed = true];
+  uint32 dwell_ms = 6;
+}
+
+message GestureEvent {
+  string gesture_type = 1;
+  float x = 2;
+  float y = 3;
+  CoordinateSpace space = 4;
+  repeated float landmarks = 5 [packed = true];
+}
+
+message SpatialEvent {
+  Pose pose = 1;
+  repeated string anchors = 2;
+}
+
+message InputEvent {
+  string event_id = 1;
+  string session_id = 2;
+  string device_id = 3;
+  Modality modality = 4;
+  uint64 monotonic_ns = 5;
+  uint64 wall_time_ns = 6;
+  float confidence = 7;
+  CoordinateSpace coordinate_space = 8;
+  string source = 9;
+  string context_id = 10;
+  string version = 11;
+  map<string, string> meta = 12;
+
+  oneof payload {
+    TouchEvent touch = 20;
+    PointerEvent pointer = 21;
+    KeyboardEvent keyboard = 22;
+    VoiceEvent voice = 23;
+    GazeEvent gaze = 24;
+    GestureEvent gesture = 25;
+    SpatialEvent spatial = 26;
+  }
+}
+
+message ObjectReference {
+  string object_id = 1;
+  string kind = 2;   // window | app | file | url | document | ui_node | spatial
+  string label = 3;
+  string uri = 4;
+  Bounds bounds = 5;
+  Pose pose = 6;
+  float confidence = 7;
+  map<string, string> attributes = 8;
+}
+
+message InteractionContext {
+  string context_id = 1;
+  string session_id = 2;
+  string device_id = 3;
+  TerminalKind terminal = 4;
+  string locale = 5;
+  string timezone = 6;
+  string active_app = 7;
+  string active_window = 8;
+  string task_id = 9;
+  repeated ObjectReference objects = 10;
+  map<string, string> environment = 11;
+}
+
+message Intent {
+  string intent_id = 1;
+  IntentKind kind = 2;
+  float confidence = 3;
+  string utterance = 4;
+  repeated ObjectReference object_refs = 5;
+  map<string, string> slots = 6;
+  string source = 7;
+  bool needs_plan = 8;
+}
+
+message ActionStep {
+  string step_id = 1;
+  string capability = 2;
+  map<string, string> arguments = 3;
+  repeated string depends_on = 4;
+  RiskLevel risk = 5;
+  bool requires_confirmation = 6;
+  StepStatus status = 7;
+  string error = 8;
+  uint32 attempts = 9;
+  string started_at = 10;
+  string finished_at = 11;
+}
+
+message ActionPlan {
+  string plan_id = 1;
+  string task_id = 2;
+  string goal = 3;
+  repeated ActionStep steps = 4;
+  map<string, string> policy = 5;
+  bool direct = 6;
+}
+
+message Citation {
+  string url = 1;
+  string title = 2;
+  string snippet = 3;
+  string cited_text = 4;
+}
+
+message Artifact {
+  string path = 1;
+  string name = 2;
+  string kind = 3;
+  string mime = 4;
+  uint64 size = 5;
+}
+
+message Feedback {
+  string feedback_id = 1;
+  FeedbackChannel channel = 2;
+  string text = 3;
+  string speech_text = 4;
+  repeated Citation citations = 5;
+  repeated Artifact artifacts = 6;
+  string severity = 7;
+  TerminalKind terminal = 8;
+  map<string, string> meta = 9;
+}
+
+message Task {
+  string task_id = 1;
+  string session_id = 2;
+  string device_id = 3;
+  string goal = 4;
+  TaskStatus status = 5;
+  ActionPlan plan = 6;
+  map<string, string> result = 7;
+  string error = 8;
+  string created_at = 9;
+  string updated_at = 10;
+}
+
+message AIPEnvelope {
+  string version = 1;
+  string type = 2;  // event | intent | plan | task | feedback
+  string trace_id = 3;
+  uint64 timestamp_ns = 4;
+
+  oneof body {
+    InputEvent event = 10;
+    Intent intent = 11;
+    ActionPlan plan = 12;
+    Task task = 13;
+    Feedback feedback = 14;
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "desktop": {
+    "elements": [
+      {"id": "save", "role": "button", "text": "保存", "bounds": [100, 200, 80, 32], "center": [140, 216], "confidence": 0.95, "source": "a11y"},
+      {"id": "save-ocr", "role": "button", "text": "保存", "bounds": [102, 201, 78, 30], "center": [141, 216], "confidence": 0.55, "source": "ocr"},
+      {"id": "cancel", "role": "button", "text": "取消", "bounds": [200, 200, 80, 32], "center": [240, 216], "confidence": 0.6, "source": "ocr"},
+      {"id": "ghost", "role": "button", "text": "删除", "bounds": [300, 200, 80, 32], "center": [340, 216], "confidence": 0.2, "source": "ocr", "actionable": false}
+    ]
+  }
+}
