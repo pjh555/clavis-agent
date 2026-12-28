@@ -15,7 +15,7 @@ dependencies = [
   "Pillow",
   "pypdf",
   "reportlab",
-  "websockets",
+  "websockets>=15",
   "xlrd",
 ]
 

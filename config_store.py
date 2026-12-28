@@ -28,6 +28,11 @@ DEFAULT_CONFIG = {
         "summary_chars": 1200,
     },
     "timeout": 120,
+    "realtime": {
+        "enabled": False,
+        "port": 8766,
+        "narrate_tools": False,
+    },
     "computer_control": {
         "enabled": True,
         "allow_windows": True,

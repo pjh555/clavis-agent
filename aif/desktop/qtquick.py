@@ -6,6 +6,7 @@ import os
 import subprocess
 from collections.abc import Callable
 
+from ..action_context import action_cancelled
 from .protocol import VERSION, failure
 
 
@@ -24,7 +25,10 @@ class QtQuickBackend:
                              ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         command += ["call", "clavisAgent", "request", payload]
         try:
-            proc = self._run(command, env=self._environment(), timeout=5,
+            env = self._environment()
+            if op == "perform" and action_cancelled():
+                return failure("cancelled", "Action cancelled before dispatch.")
+            proc = self._run(command, env=env, timeout=5,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, check=False)
         except subprocess.TimeoutExpired:
@@ -55,6 +59,13 @@ class QtQuickBackend:
 
     def capture(self, *, target: str, max_nodes: int = 300) -> dict:
         return self._request("capture", target=target, max_nodes=max_nodes)
+
+    def watch(self, *, target: str, max_nodes: int = 300) -> dict:
+        # Old bridges only support capture, which would replace a pending action.
+        result = self._request("watch", target=target, max_nodes=max_nodes)
+        if result.get("code") == "invalid_request":
+            return failure("bridge_upgrade_required", "Update AgentTree.qml to enable watch.")
+        return result
 
     def perform(self, *, target: str, max_nodes: int, revision: str,
                 node_id: str, action: str, value: object = None) -> dict:

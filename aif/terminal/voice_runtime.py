@@ -264,6 +264,11 @@ class VoiceRuntime:
             _VOSK_MODEL_CACHE = handle
         return _VOSK_MODEL_CACHE
 
+    @staticmethod
+    def _espeak_binary() -> str:
+        binary = ESPEAK_ROOT / "usr/bin/espeak-ng"
+        return str(binary) if binary.exists() else (shutil.which("espeak-ng") or "")
+
     def _espeak_env(self, ) -> dict | None:
         binary = ESPEAK_ROOT / "usr/bin/espeak-ng"
         if not binary.exists():
@@ -289,7 +294,7 @@ class VoiceRuntime:
             local = self._vosk_model() is not None
             local_name = "vosk"
         else:
-            local = (ESPEAK_ROOT / "usr/bin/espeak-ng").exists()
+            local = bool(self._espeak_binary())
             local_name = "espeak"
         if preferred == "deepseek":
             return "deepseek" if cloud else ""
@@ -343,7 +348,7 @@ class VoiceRuntime:
                     pass
             return
         command = [
-            str(ESPEAK_ROOT / "usr/bin/espeak-ng"),
+            self._espeak_binary(),
             "-v", str(voice_cfg.get("tts_voice") or "zh-cn"),
             "-s", str(int(voice_cfg.get("tts_speed") or 150)),
             "-a", "185", "-g", "4",
@@ -368,7 +373,7 @@ class VoiceRuntime:
         # (balance, network, quota) the on-device voice takes over.
         candidates = [engine]
         if engine == "deepseek" and str(voice_cfg.get("tts_engine") or "auto") == "auto" \
-                and (ESPEAK_ROOT / "usr/bin/espeak-ng").exists():
+                and self._espeak_binary():
             candidates.append("local")
         self.voice_dir.mkdir(parents=True, exist_ok=True)
         output = self.voice_dir / f"tts-{uuid.uuid4().hex[:12]}.wav"
@@ -678,7 +683,7 @@ class VoiceRuntime:
                     else:
                         raw = lib.vosk_recognizer_partial_result(recognizer)
                         data = json.loads(raw.decode("utf-8")) if raw else {}
-                        partial = str(data.get("text") or "")
+                        partial = str(data.get("partial") or data.get("text") or "")
                         if partial:
                             self.voice_state["partial"] = partial
         finally:

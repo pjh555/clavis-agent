@@ -145,6 +145,19 @@ Item {
             list.contentY = 0
             wait(1)
         }
+        function test_watchDoesNotInvalidateApproval() {
+            verify(bridge.allowFor(30))
+            const pending = capture(50)
+            const small = send({version: 1, op: "watch", target: "settings", max_nodes: 2})
+            verify(small.ok && small.truncated)
+            const passive = send({version: 1, op: "watch", target: "settings"})
+            verify(passive.ok)
+            compare(node(small, "apply").id, node(passive, "apply").id)
+            verify(!("value" in node(passive, "editor")))
+            compare(perform(passive, "apply", "click").code, "stale_revision")
+            verify(perform(pending, "apply", "click").ok)
+            compare(applyButton.clicks, 1)
+        }
         function test_capture() {
             const s = capture()
             verify(!s.writable && !s.truncated)

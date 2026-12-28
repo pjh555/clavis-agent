@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit
 
+from ..action_context import action_cancelled
 from ..platform.linux import parse_windows, volume_command
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ def _action(services: ToolServices, name: str, config: dict, value: str | int,
             command: list[str], **options) -> dict:
     # Only a missing adapter may fall back. A failed action may already
     # have delivered input, launched a process or changed application state.
+    if action_cancelled():
+        return services.error("任务已停止")
     result = services.platform_call(name, value)
     if result is not None:
         return result
@@ -176,11 +179,15 @@ def _pointer(services: ToolServices, name, config, args) -> dict:
             x, y = map(_integer, element.center)
     if x is None or y is None:
         return services.error("缺少有效的屏幕坐标或可定位的桌面控件")
+    if action_cancelled():
+        return services.error("任务已停止")
     moved = services.run_command(["ydotool", "mousemove", "--absolute", str(x), str(y)], config)
     if not moved.get("ok"):
         return services.error("无法移动指针，请检查 ydotoold：" + str(moved.get("error") or ""))
     if name == "desktop_move":
         return moved
+    if action_cancelled():
+        return services.error("任务已停止，未执行点击")
     return services.run_command(["ydotool", "click", code], config)
 
 

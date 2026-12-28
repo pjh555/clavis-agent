@@ -46,6 +46,7 @@ from config_store import ConfigStore, deep_merge, migrate_config
 
 from aif import protocol as aip
 from aif.artifacts import ArtifactStore
+from aif.action_context import action_cancelled
 from aif.desktop.applications import (
     find_installed_app, installed_apps, search_installed_apps,
 )
@@ -1058,6 +1059,8 @@ def _desktop_message_flow(config: dict, app: dict, goal: str,
     if wants_send:
         actions.append(("send", lambda: _send_key(config, "Return"), 0))
     for action, operation, delay in actions:
+        if action_cancelled():
+            return _tool_error("任务已停止")
         focus = _focused_window_info(config)
         if not focus.get("id") or str(focus["id"]) != str(window["id"]):
             return _tool_error("聊天窗口焦点变化，已停止输入")
@@ -1325,6 +1328,8 @@ def _run_streaming_command(command: str, config: dict, *,
 
 
 def _run_command(command, config: dict, input_text: str | None = None, shell: bool = False) -> dict:
+    if action_cancelled():
+        return _tool_error("任务已停止")
     if shell:
         return _run_shell_sandboxed(str(command), config, input_text)
     cc = _computer_config(config)
@@ -2142,6 +2147,8 @@ def _manage_skill(arguments: dict) -> dict:
 
 def _try_platform(method: str, *args: object, **kwargs: object) -> dict | None:
     """Fall back only if the adapter did not attempt the operation."""
+    if action_cancelled():
+        return _tool_error("任务已停止")
     bridge = PlatformToolBridge(aif_runtime().platform)
     handler = getattr(bridge, method, None)
     if handler is None:
@@ -4720,10 +4727,10 @@ def _stop_daemon_workers() -> bool:
     return all(item["ok"] for item in lifecycle.close())
 
 
-def _finish_daemon_shutdown(servers: DaemonServers) -> bool:
+def _finish_daemon_shutdown(servers: DaemonServers, *, live_drained: bool = True) -> bool:
     requests_drained = servers.close()
     workers_drained = _stop_daemon_workers()
-    if not (requests_drained and workers_drained):
+    if not (live_drained and requests_drained and workers_drained):
         return False
     mcp = _AGENT_RUNTIME.peek("mcp")
     if mcp is not None and not mcp.close():
@@ -4800,6 +4807,38 @@ def _migrate_state_databases() -> list[dict]:
 
 
 _MEMORY_SYNC = None
+
+
+def _build_realtime_server(config: dict):
+    """The live listener is loopback-only and always requires our local token."""
+    options = config.get("realtime") or {}
+    if options.get("enabled") is not True:
+        return None
+    from aif.realtime.audio import DuplexAudio
+    from aif.realtime.brain import AgentBrain
+    from aif.realtime.perception import DesktopWatch
+    from aif.realtime.session import RealtimeSession
+    from aif.realtime.transport import RealtimeServer, require_token
+
+    def microphone(**callbacks):
+        current = load_config()
+        if current.get("enabled") is False or (current.get("realtime") or {}).get("enabled") is not True:
+            raise RuntimeError("实时服务未启用")
+        return DuplexAudio(voice_runtime(), current, **callbacks)
+
+    def session():
+        return RealtimeSession(
+            AgentBrain(request_chat_full, load_config),
+            audio_factory=microphone,
+            watch_factory=lambda emit: DesktopWatch(
+                _DESKTOP_RUNTIME, load_config, emit=emit,
+                windows=lambda: _niri_windows(load_config())),
+            narrate=options.get("narrate_tools") is True,
+            auto_speak=(load_config().get("voice") or {}).get("auto_speak") is not False,
+            cancel_task=lambda task_id: aif_runtime().cancel_task(task_id),
+        )
+
+    return RealtimeServer(session, require_token(_API_AUTH), port=options.get("port", 8766))
 
 
 def main() -> int:
@@ -4914,12 +4953,18 @@ def main() -> int:
             except Exception as error:
                 print(f"[clavis-agent] interaction resume failed: {error}", flush=True)
         servers.start_background(resume_interaction, name="clavis-interaction-resume")
+    realtime = None
     try:
+        realtime = _build_realtime_server(config)
+        if realtime is not None:
+            realtime.start()
+            print(f"[clavis-agent] realtime ws://127.0.0.1:{realtime.port}/v1/realtime", flush=True)
         servers.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        drained = _finish_daemon_shutdown(servers)
+        live_drained = realtime is None or realtime.close()
+        drained = _finish_daemon_shutdown(servers, live_drained=live_drained)
         if not drained:
             print("[clavis-agent] shutdown deadline exceeded; active work may require recovery",
                   file=sys.stderr, flush=True)

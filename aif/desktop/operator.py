@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Protocol
 from urllib.parse import quote
 
+from ..action_context import action_cancelled, current_action
+
 
 class DesktopServices(Protocol):
     """Structural port supplied by the host, independent of its other backends."""
@@ -26,6 +28,22 @@ class DesktopServices(Protocol):
 
 class _Stopped(Exception):
     """The next input would be unsafe or its outcome could not be verified."""
+
+
+def _check_cancelled() -> None:
+    if action_cancelled():
+        raise _Stopped("任务已停止")
+
+
+def _pause(seconds: float) -> None:
+    if current_action.get() is None:
+        time.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while (remaining := end - time.monotonic()) > 0:
+        _check_cancelled()
+        time.sleep(min(remaining, 0.04))
+    _check_cancelled()
 
 
 def _select_target(services: DesktopServices, goal: str) -> tuple[str, dict | None]:
@@ -79,7 +97,7 @@ def _execute_step(services: DesktopServices, config: dict, plan: dict, observati
             delay = max(0.2, min(10.0, float(plan.get("seconds") or 1.0)))
         except (TypeError, ValueError, OverflowError):
             delay = 1.0
-        time.sleep(delay)
+        _pause(delay)
     elif action != "observe":
         raise _Stopped("不支持的桌面操作")
     return {"ok": True}
@@ -105,6 +123,7 @@ class _Task:
         return reply
 
     def send(self, step: dict, callback: Callable, *args) -> None:
+        _check_cancelled()
         try:
             result = callback(*args)
         except _Stopped as error:
@@ -119,6 +138,7 @@ class _Task:
             raise _Stopped(str(error))
 
     def check_focus(self) -> None:
+        _check_cancelled()
         if self.app and self.services.desktop_focus_is_app(self.config, self.app) is not True:
             raise _Stopped("目标应用未获得焦点，已停止操作")
 
@@ -132,7 +152,7 @@ class _Task:
             self.send({"action": "launch", "app": self.app.get("name") or self.wanted},
                       self.services.execute_tool, "open_app", {"app_id": self.app.get("id")}, self.config)
             for _ in range(14):
-                time.sleep(0.5)
+                _pause(0.5)
                 window = self.services.desktop_window_for(self.config, self.app)
                 if window:
                     break
@@ -141,11 +161,12 @@ class _Task:
         self.window_id = window["id"]
         self.send({"action": "focus", "window": self.window_id},
                   self.services.execute_tool, "focus_window", {"id": self.window_id}, self.config)
-        time.sleep(0.4)
+        _pause(0.4)
         self.check_focus()
         self.observation = {"window": {k: window.get(k) for k in ("id", "app_id", "title")}}
 
     def observe(self) -> None:
+        _check_cancelled()
         observed = self.services.desktop_observe(self.config)
         if not isinstance(observed, dict) or observed.get("ok") is False:
             raise _Stopped("无法观察目标窗口")
@@ -172,10 +193,10 @@ class _Task:
         search = query and any(t in app_id for t in ("chrome", "chromium", "firefox", "browser"))
         if search:
             self.step({"action": "key", "key": "l", "modifiers": ["ctrl"]})
-            time.sleep(0.2)
+            _pause(0.2)
             self.step({"action": "type", "text": "https://www.google.com/search?q=" + quote(query)})
             self.step({"action": "key", "key": "Return"})
-            time.sleep(3.0)
+            _pause(3.0)
             self.observe()
             if self.verified():
                 return self.result()

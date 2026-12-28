@@ -596,6 +596,11 @@ class CapabilityRegistry:
             return stopped.is_set() or (cancelled is not None and cancelled())
 
         def invoke_claimed() -> ExecutionResult:
+            # A cancellation may arrive while the worker waits for the device.
+            if should_stop():
+                release_claim()
+                return ExecutionResult(False, error="action stopped before dispatch",
+                                       capability=name, meta={"not_started": True})
             if authorize is not None and not authorize():
                 release_claim()
                 return ExecutionResult(False, error="确认已过期或操作目标已变更",

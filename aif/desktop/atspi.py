@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Any
 
+from ..action_context import action_cancelled
 from ..surfaces import accessibility
 from ..surfaces.clipboard import is_secret
 from .protocol import MAX_NODES, VERSION, failure
@@ -254,4 +255,7 @@ class AtspiBackend:
                 return failure("stale_revision", "The application tree changed. Capture it again.")
             if not control:
                 return failure("node_not_found", "No such node in the current tree.")
+            # A stop may arrive during the preceding synchronous D-Bus scan.
+            if action_cancelled():
+                return failure("cancelled", "Action cancelled before dispatch.")
             return _invoke(target, control, action, value)

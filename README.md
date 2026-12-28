@@ -3,6 +3,12 @@
 从 Clavis Shell 拆出的本地桌面 Agent 后端，包含 AIF 运行时、能力注册表、
 规划/执行引擎、工具权限、HTTP daemon 与全部单元测试。
 
+## 全双工实时会话
+
+[启动和使用说明](docs/realtime.md) 包含语音插话、实时文字、窗口和控件树订阅、权限及验收步骤。服务默认关闭。将 `"realtime": {"enabled": true}` 合并到已有的 `~/.config/clavis/agent.json` 后重启守护进程，再运行 `python3 -m aif.realtime.client`。
+
+输入 `/watch` 观察窗口，`/audio.start` 开始收音，`/stop` 中断本轮，`/quit` 断开。麦克风和桌面观察都需要主动开启。
+
 ## 桌面控件树
 
 通过 `desktop_ui_tree` 观察应用，再用 `desktop_ui_action` 操作当前节点。支持接入桥的 Qt Quick 子树和 Linux AT-SPI 无障碍树，可按控件能力执行点击、聚焦、切换、编辑文本、设置数值和滚动。
@@ -37,6 +43,7 @@ python3 clavis-agentd.py
 ```bash
 python3 -m unittest discover -s tests
 bash scripts/check.sh
+bash scripts/check-realtime.sh
 ```
 
 ## 依赖

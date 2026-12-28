@@ -25,3 +25,9 @@ def action_scope(action: ActionContext):
         yield
     finally:
         current_action.reset(token)
+
+
+def action_cancelled() -> bool:
+    """Check the current task again between individual OS operations."""
+    action = current_action.get()
+    return bool(action and action.cancelled())

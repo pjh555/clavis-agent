@@ -13,6 +13,8 @@ QtObject {
     property int _serial: 0
     property int _nextNodeId: 0
     property var _ids: new Map()
+    property var _watchIds: new Map()
+    property int _watchSerial: 0
 
     onSceneChanged: revoke()
     onTargetNameChanged: revoke()
@@ -53,6 +55,7 @@ QtObject {
         _expires = 0
         _snapshot = null
         _ids = new Map()
+        _watchIds = new Map()
     }
 
     function _shown() {
@@ -144,7 +147,9 @@ QtObject {
 
     // refs stay local. Comparing the QQuickItems as well as their rendered
     // metadata catches replaced delegates at an otherwise identical index.
-    function _scan(limit) {
+    function _scan(limit, watching) {
+        // Passive scans never change action IDs or replace the pending snapshot.
+        const previousIds = watching ? _watchIds : _ids
         const result = {limit, refs: [], nodes: [], truncated: false}
         // Keep IDs for surviving controls across readback, regardless of row order.
         // Rebuild the map every scan so discarded delegates cannot accumulate.
@@ -167,9 +172,12 @@ QtObject {
                     result.truncated = true
                     return
                 }
-                const id = tree._ids.get(item) || "n" + (++tree._nextNodeId)
+                const id = previousIds.get(item) || (watching ? "w" : "n") + (++tree._nextNodeId)
                 ids.set(item, id)
-                result.nodes.push(_row(item, role, id, parent, bounds))
+                const row = _row(item, role, id, parent, bounds)
+                if (watching && role === "textbox")
+                    delete row.value
+                result.nodes.push(row)
                 result.refs.push(item)
                 parent = id
             }
@@ -195,8 +203,12 @@ QtObject {
                 return result
         }
         visit(tree.scene, "", clip, 0)
-        tree._ids = ids
-        result.signature = JSON.stringify(result.nodes)
+        if (watching) {
+            tree._watchIds = ids
+        } else {
+            tree._ids = ids
+            result.signature = JSON.stringify(result.nodes)
+        }
         return result
     }
 
@@ -204,6 +216,12 @@ QtObject {
         return a && a.truncated === b.truncated && a.refs.length === b.refs.length
                 && a.refs.every((ref, i) => ref === b.refs[i])
                 && a.signature === b.signature
+    }
+
+    function _watch(limit) {
+        const current = _scan(limit, true)
+        return {version: 1, ok: true, target: targetName, revision: "watch-" + (++_watchSerial),
+                nodes: current.nodes, truncated: current.truncated, writable: _expires > Date.now()}
     }
 
     function _capture(limit) {
@@ -284,7 +302,7 @@ QtObject {
             return JSON.stringify(_error("invalid_request", "Malformed JSON"))
         }
         try {
-            if (!req || req.version !== 1 || !["capture", "perform"].includes(req.op)
+            if (!req || req.version !== 1 || !["capture", "perform", "watch"].includes(req.op)
                 || (req.max_nodes !== undefined
                     && (!Number.isInteger(req.max_nodes) || req.max_nodes < 1 || req.max_nodes > 1000)))
                 return JSON.stringify(_error("invalid_request", "Invalid request or version"))
@@ -292,10 +310,13 @@ QtObject {
                 return JSON.stringify(_error("target_not_found", "Unknown target"))
             if (!_shown())
                 return JSON.stringify(_error("unavailable", "Scene not visible"))
+            if (req.op === "watch")
+                return JSON.stringify(_watch(req.max_nodes === undefined ? 300 : req.max_nodes))
             return JSON.stringify(req.op === "capture"
                 ? _capture(req.max_nodes === undefined ? 300 : req.max_nodes) : _perform(req))
         } catch (e) {
-            _snapshot = null
+            if (!req || req.op !== "watch")
+                _snapshot = null
             return JSON.stringify(_error("action_failed", "Cannot access the requested control"))
         }
     }

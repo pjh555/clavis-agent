@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
+from ..action_context import action_cancelled
 from .protocol import ACTIONS, MAX_NODES, TreeBackend, failure, finite_number, validate_tree
 
 
@@ -95,11 +96,28 @@ class DesktopRuntime:
         except Exception:
             return failure("unavailable", "The desktop provider could not inspect this application.")
 
+    def _valid_target(self, backend: str, target: str, limit: int) -> bool:
+        return (isinstance(backend, str) and backend in self._backends
+                and isinstance(target, str) and bool(target.strip()) and "\0" not in target
+                and len(target) <= 256 and type(limit) is int and 1 <= limit <= MAX_NODES)
+
+    def sample(self, *, backend: str, target: str, max_nodes: int = 300) -> dict:
+        """Read a passive frame without minting, evicting or replacing an action snapshot."""
+        if not self._valid_target(backend, target, max_nodes):
+            return failure("invalid_request", "Provide a backend, explicit target and valid tree limit.")
+        if backend == "atspi":  # AT-SPI has no outstanding capture state.
+            return self._capture(backend, target, max_nodes)
+        watch = getattr(self._backends[backend], "watch", None)
+        if watch is None:
+            return failure("unavailable", "Passive observation unavailable.")
+        try:
+            return validate_tree(watch(target=target, max_nodes=max_nodes), target, max_nodes)
+        except Exception:
+            return failure("unavailable", "The desktop provider could not inspect this application.")
+
     def observe(self, session: str, *, backend: str, target: str, max_nodes: int = 300,
                 query: str = "", role: str = "") -> dict:
-        if (not isinstance(backend, str) or backend not in self._backends
-                or not isinstance(target, str) or not target.strip() or "\0" in target
-                or len(target) > 256 or type(max_nodes) is not int or not 1 <= max_nodes <= MAX_NODES
+        if (not self._valid_target(backend, target, max_nodes)
                 or not isinstance(query, str) or not isinstance(role, str)):
             return failure("invalid_request", "Provide a backend, explicit target and valid tree limit.")
         with self._lock:
@@ -157,6 +175,8 @@ class DesktopRuntime:
                 return {"ok": True, "output": dict(result, dry_run=True)}
             # Consume before crossing the transport, including ambiguous timeouts.
             del self._snapshots[snapshot_id]
+            if action_cancelled():
+                return failure("cancelled", "Action cancelled before dispatch.")
             try:
                 reply = self._backends[snap.backend].perform(
                     target=snap.target, max_nodes=snap.limit, revision=snap.revision,
@@ -177,6 +197,9 @@ class DesktopRuntime:
             for attempt in range(3):
                 if attempt:
                     time.sleep(0.06 * attempt)
+                if action_cancelled():
+                    result["readback_error"] = "cancelled"
+                    break
                 after = self._capture(snap.backend, snap.target, snap.limit)
                 if not after["ok"]:
                     result["readback_error"] = after.get("code", "unavailable")

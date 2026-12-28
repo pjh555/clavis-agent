@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .action_context import current_action
+from .action_context import action_cancelled, current_action
 from .desktop.runtime import DesktopRuntime
 from .desktop.targets import task_backends
 from .desktop.tools import TREE_TOOLS
@@ -650,6 +650,8 @@ def execute_tool(services: ToolServices, name: str, arguments: dict,
     The registry keeps each capability independent and testable instead of
     growing one if/elif chain.
     """
+    if action_cancelled():
+        return services.error("任务已停止")
     name = str(name or "")
     arguments = arguments if isinstance(arguments, dict) else {}
 
