@@ -3,6 +3,15 @@
 从 Clavis Shell 拆出的本地桌面 Agent 后端，包含 AIF 运行时、能力注册表、
 规划/执行引擎、工具权限、HTTP daemon 与全部单元测试。
 
+## 桌面控件树
+
+通过 `desktop_ui_tree` 观察应用，再用 `desktop_ui_action` 操作当前节点。支持接入桥的 Qt Quick 子树和 Linux AT-SPI 无障碍树，可按控件能力执行点击、聚焦、切换、编辑文本、设置数值和滚动。
+
+- [桌面运行时、权限与测试](docs/desktop-runtime.md)
+- [Qt Quick 接入示例](docs/qtquick-bridge.md)
+
+在 Quickshell 桌面中执行 `bash examples/qtquick/run.sh` 启动独立示例。示例默认只读，点击窗口内的授权按钮可临时开放操作。
+
 ## 目录
 
 ```text

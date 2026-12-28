@@ -22,6 +22,7 @@ from .events import EventStore
 from .operations import OperationJournal
 from .observability import TraceStore
 from .resources import ResourceArbiter
+from .desktop.targets import task_backends
 from .exec_policy import ExecPolicy
 from .trace import current_trace
 from .workers import WorkerPool
@@ -35,7 +36,10 @@ from .protocol import (
 # Tool name -> permission flag in computer_control (or an extension namespace).
 TOOL_PERMISSIONS: dict[str, str] = {
     "list_installed_apps": "allow_launch",
+    "open_app": "allow_launch",
     "open_url": "allow_launch",
+    "desktop_ui_tree": "allow_windows",
+    "desktop_ui_action": "allow_input",
     "list_windows": "allow_windows",
     "focus_window": "allow_windows",
     "list_monitors": "allow_windows",
@@ -80,7 +84,6 @@ TOOL_PERMISSIONS: dict[str, str] = {
     "android_input_text": "allow_android",
     "android_screenshot": "allow_android",
     "android_semantic": "allow_android",
-    "app_task": "allow_android",
     "capture_screen": "allow_translate",
     "translate_text": "allow_translate",
     "translate_screen": "allow_translate",
@@ -99,6 +102,8 @@ TOOL_RISK: dict[str, RiskLevel] = {
     "key_combo": RiskLevel.MEDIUM,
     "desktop_move": RiskLevel.LOW,
     "desktop_click": RiskLevel.HIGH,
+    "desktop_ui_action": RiskLevel.HIGH,
+    "open_app": RiskLevel.MEDIUM,
     "set_clipboard": RiskLevel.MEDIUM,
     "read_focused_app_text": RiskLevel.MEDIUM,
     "manage_mcp": RiskLevel.MEDIUM,
@@ -131,6 +136,7 @@ TOOL_RISK: dict[str, RiskLevel] = {
 }
 
 SIDE_EFFECT_TOOLS = {
+    "open_app", "desktop_ui_action",
     "open_url", "focus_window", "close_window", "toggle_fullscreen",
     "focus_monitor", "move_window_to_monitor",
     "type_text", "press_key", "key_combo", "desktop_move", "desktop_click",
@@ -215,6 +221,12 @@ class PermissionPolicy:
             return PermissionDecision(True, execution.reason,
                                       RiskLevel.MEDIUM,
                                       execution.requires_confirmation, "mcp")
+        if capability_name == "app_task":
+            backend = (arguments or {}).get("backend", "auto")
+            if backend not in task_backends(cc):
+                return PermissionDecision(False, "应用后端未获授权，请显式选择可用后端", risk, False, "")
+        if capability_name == "desktop_ui_action" and cc.get("allow_windows") is False:
+            return PermissionDecision(False, "权限 allow_windows 已关闭", risk, False, "allow_windows")
         if permission:
             allowed = cc.get(permission, DEFAULT_PERMISSIONS.get(permission, True)) is not False
             if not allowed:
@@ -386,7 +398,8 @@ class CapabilityRegistry:
                     permission=TOOL_PERMISSIONS.get(tool_name, ""),
                     risk=TOOL_RISK.get(tool_name, RiskLevel.LOW),
                     side_effect=side_effect,
-                    idempotent=not side_effect,
+                    # UI observations mint one-shot, revision-bound snapshot IDs.
+                    idempotent=not side_effect and tool_name != "desktop_ui_tree",
                     tags=list(function.get("tags") or [])
                     or (["mcp"] if tool_name.startswith("mcp__") else []),
                     timeout_seconds=TOOL_TIMEOUTS.get(tool_name, 0.0),
@@ -812,6 +825,7 @@ _BUILTINS: tuple[AgentDefinition, ...] = (
         system_prompt="You operate the desktop and Android device carefully. "
                       "Observe before acting, verify after acting and respect approvals.",
         tools_allowlist=[
+            "desktop_ui_tree", "desktop_ui_action", "open_app",
             "list_windows", "focus_window", "open_url", "type_text",
             "press_key", "key_combo", "get_clipboard", "set_clipboard",
             "list_installed_apps", "list_audio_devices", "set_audio_volume",
@@ -821,7 +835,7 @@ _BUILTINS: tuple[AgentDefinition, ...] = (
             "android_input_text", "android_keyevent", "android_semantic",
             "app_task", "tool_search",
         ],
-        preload_tools=["list_windows", "open_url", "type_text",
+        preload_tools=["desktop_ui_tree", "desktop_ui_action", "list_windows", "open_url", "type_text",
                        "android_current_activity", "app_task"],
         max_iterations=16, max_agent_depth=1,
         tags=["operator", "android", "desktop"],

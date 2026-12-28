@@ -15,18 +15,20 @@ import socket
 import subprocess
 import threading
 import time
-import urllib
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
 from aif.cognitive.base import ModelRequest
 from aif.surfaces import parse_blocks
 from ..action_context import current_action
+from ..desktop.operator import desktop_app_task
 from ..grounding import CompositeGrounding, GroundedElement, GroundedScene
 from ..control import (ControlContext, ControlDirective, ControlExecutor,
                        ControlPlan, LlmControlPlanner, RuleControlPlanner,
@@ -2142,160 +2144,13 @@ def _android_app_task_bound(services, config, device, goal, *, max_steps, confir
 
 def _desktop_app_task(services: AndroidOperatorServices, config: dict, goal: str, *, max_steps: int = 10,
                       confirm: bool = False) -> dict:
-    """Generic observe/plan/act loop for desktop apps.
+    """Compatibility entry point for the standalone desktop operator."""
+    return desktop_app_task(
+        services, config, goal, max_steps=max_steps, confirm=confirm,
+        query=_goal_query(services, goal), simple_open=_simple_open_goal(services, goal),
+        vision_plan=partial(_vision_plan, services, backend="desktop"),
+        delegate_task=partial(_android_app_task, services))
 
-    It has no app-specific branches.  WPS still has its richer document
-    semantic surface; this path is for ordinary GUI apps.
-    """
-    url_match = re.search(r"https?://[^\s，。；;]+", goal, re.I)
-    if url_match and any(word in goal.casefold() for word in
-                         ("打开", "访问", "浏览", "open", "browse", "visit")):
-        opened = services.execute_tool("open_url", {"url": url_match.group(0)},
-                                       services.load_config())
-        return {"ok": bool(opened.get("ok")), "backend": "desktop",
-                "steps": [{"action": "open_url", "url": url_match.group(0),
-                           "result": "ok" if opened.get("ok") else
-                           str(opened.get("error") or "failed")}],
-                **({} if opened.get("ok") else {"error": opened.get("error")})}
-    match = re.search(r"(?:打开|启动|运行|open|launch|run)\s*([^\s，。,.;；]{1,40})", goal, re.I)
-    wanted = (match.group(1) if match else "").strip()
-    app = services.desktop_app_for(goal) or (services.find_installed_app(wanted) if wanted else None)
-    if app and str(app.get("id") or "").startswith("droidloom-"):
-        return _android_app_task(services, config, goal, max_steps=max_steps)
-    steps: list[dict] = []
-    window = None
-    if app:
-        # Reuse an already-open window instead of spawning a duplicate.
-        window = services.desktop_window_for(config, app)
-        if window:
-            services.niri_action(["focus-window", "--id", str(window.get("id"))], config)
-            steps.append({"action": "focus", "window": window.get("id")})
-            time.sleep(0.4)
-        else:
-            launch = services.niri_action(["spawn", "--", "gtk-launch", app["id"]], config)
-            steps.append({"action": "launch", "app": app.get("name") or wanted,
-                          "result": "ok" if launch.get("ok") else str(launch.get("error") or "failed")})
-            if not launch.get("ok"):
-                return {"ok": False, "backend": "desktop", "error": "无法启动应用",
-                        "steps": steps}
-            for _ in range(14):
-                time.sleep(0.5)
-                window = services.desktop_window_for(config, app)
-                if window:
-                    break
-            if window:
-                services.niri_action(["focus-window", "--id", str(window.get("id"))], config)
-                steps.append({"action": "focus", "window": window.get("id")})
-                time.sleep(0.5)
-    if app and not window:
-        return {"ok": False, "backend": "desktop", "app": app.get("name") or wanted,
-                "error": "目标应用没有出现窗口，可能安装损坏或启动失败",
-                "steps": steps}
-    if app and window and _simple_open_goal(services, goal):
-        return {"ok": True, "backend": "desktop", "app": app.get("name") or wanted,
-                "steps": steps, "observation": {"window": {
-                    "id": window.get("id"), "app_id": window.get("app_id"),
-                    "title": window.get("title")}}}
-    if app and window:
-        message_result = services.desktop_message_flow(config, app, goal, confirm=confirm)
-        if message_result is not None:
-            return message_result
-    observation = services.desktop_observe(config)
-    # Universal browser search affordance: Ctrl+L + URL + Enter. This is a
-    # browser-class operation, not a per-site or per-app recipe.
-    query = _goal_query(services, goal)
-    app_id = str((app or {}).get("id") or "").lower()
-    is_browser = any(token in app_id for token in ("chrome", "chromium", "firefox", "browser"))
-    if query and is_browser:
-        url = "https://www.google.com/search?q=" + urllib.parse.quote(query)
-        services.send_key(config, "l", ("ctrl",))
-        time.sleep(0.2)
-        typed = services.desktop_type_text(config, url)
-        services.send_key(config, "Return")
-        time.sleep(3.0)
-        observation = services.desktop_observe(config)
-        steps.append({"action": "type", "text": url,
-                      "result": "ok" if typed.get("ok") else str(typed.get("error") or "failed")})
-        if services.desktop_goal_verified(config, app, goal, observation):
-            return {"ok": True, "backend": "desktop",
-                    "app": app.get("name") if app else wanted,
-                    "steps": steps, "observation": observation}
-    completed = False
-    for _step in range(max(1, min(12, int(max_steps)))):
-        plan = None
-        if not str(observation.get("ocr_text") or "").strip():
-            plan = _vision_plan(services, config, goal, observation, steps, backend="desktop")
-        if plan is None:
-            plan = services.desktop_semantic_plan(config, goal, observation, steps)
-        if not isinstance(plan, dict) or plan.get("ok") is False:
-            return tool_error(str((plan or {}).get("error") or "无法生成桌面操作计划"))
-        action = str(plan.get("action") or "").lower()
-        if plan.get("done") is True or action == "done":
-            if app and not services.desktop_focus_is_app(config, app):
-                # A model can mistake an unrelated foreground window for the
-                # requested app. Re-focus the target and observe instead.
-                window = services.desktop_window_for(config, app)
-                if window:
-                    services.niri_action(["focus-window", "--id", str(window.get("id"))], config)
-                    time.sleep(0.5)
-                steps.append(plan)
-                observation = services.desktop_observe(config)
-                continue
-            if query and is_browser and not services.desktop_goal_verified(config, app, goal, observation):
-                plan["done"] = False
-                plan["reason"] = "URL/title does not yet show the requested search query"
-                steps.append(plan)
-                observation = services.desktop_observe(config)
-                continue
-            plan["result"] = "goal verified by planner"
-            steps.append(plan)
-            completed = True
-            break
-        result: dict
-        if action == "key":
-            key = str(plan.get("key") or "").strip()
-            mods = tuple(str(item).lower() for item in (plan.get("modifiers") or [])
-                         if str(item).lower() in ("ctrl", "shift", "alt", "super", "meta"))
-            if not key:
-                result = tool_error("缺少按键")
-            else:
-                result = services.send_key(config, key, mods)
-        elif action == "type":
-            text = str(plan.get("text") or "")
-            result = services.desktop_type_text(config, text) if text else tool_error("缺少文本")
-        elif action == "click":
-            try:
-                x, y = int(plan.get("x")), int(plan.get("y"))
-            except (TypeError, ValueError):
-                result = tool_error("缺少有效坐标")
-            else:
-                geometry = observation.get("geometry") if isinstance(observation, dict) else {}
-                if isinstance(geometry, dict):
-                    x += int(geometry.get("x") or 0)
-                    y += int(geometry.get("y") or 0)
-                result = services.desktop_click(config, x, y)
-        elif action == "wait":
-            try:
-                delay = max(0.2, min(10.0, float(plan.get("seconds") or 1.0)))
-            except (TypeError, ValueError):
-                delay = 1.0
-            time.sleep(delay)
-            result = {"ok": True, "output": "waited"}
-        else:
-            result = {"ok": True, "output": "observed"}
-        plan["result"] = "ok" if result.get("ok") else str(result.get("error") or "failed")
-        steps.append(plan)
-        if not result.get("ok"):
-            # Non-fatal for missing pointer backend; keep the loop alive so the
-            # planner can fall back to keyboard navigation.
-            time.sleep(0.8)
-        observation = services.desktop_observe(config)
-        if services.desktop_goal_verified(config, app, goal, observation):
-            completed = True
-            break
-    return {"ok": completed, "backend": "desktop",
-            "app": app.get("name") if app else wanted,
-            "steps": steps, "observation": observation}
 
 def _app_task_backend(services: AndroidOperatorServices, goal: str, backend: str) -> str:
     backend = str(backend or "auto").strip().lower()

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ..capability import TOOL_RISK
+from ..desktop.targets import needs_tree
 from ..protocol import (
     ActionPlan, ActionStep, Intent, IntentKind, InteractionContext, RiskLevel,
     new_id,
@@ -152,6 +153,11 @@ class Planner:
         if intent.kind in (IntentKind.CANCEL, IntentKind.CONFIRM):
             plan.direct = True
             return plan
+        # A node operation needs an observation first. Never reduce it to a
+        # keyboard action against whichever window happens to have focus.
+        if needs_tree(intent.utterance):
+            plan.direct = False
+            return plan
         # Compound "open app + do something" goals are executed by the app
         # operator, which observes after each step and can continue searching,
         # tapping and verifying instead of stopping after launch.
@@ -188,6 +194,8 @@ class Planner:
         slots = intent.slots or {}
         refs = intent.object_refs or []
         if intent.kind is IntentKind.APP_TASK:
+            if not _is_android_goal(intent.utterance, context):
+                return None
             goal = _resolved_open_goal(intent, context)
             if not goal:
                 return None
@@ -200,6 +208,14 @@ class Planner:
                               risk=RiskLevel.HIGH if risky else RiskLevel.MEDIUM,
                               requires_confirmation=risky)
         if intent.kind is IntentKind.OPEN_APP:
+            name = str(slots.get("name") or "").casefold()
+            if name and not _is_android_goal(intent.utterance, context):
+                apps = [item for item in (context.environment or {}).get("installed_apps") or []
+                        if isinstance(item, dict) and item.get("id")
+                        and name in (str(item["id"]).casefold(), str(item.get("name") or "").casefold())]
+                if len(apps) == 1:
+                    return ActionStep(step_id=new_id("step"), capability="open_app",
+                                      arguments={"app_id": apps[0]["id"]}, risk=RiskLevel.MEDIUM)
             goal = _resolved_open_goal(intent, context)
             if not goal:
                 return None

@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextvars
 import json
 import os
-import re
 import shlex
 import threading
 from dataclasses import dataclass
@@ -18,6 +17,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .action_context import current_action
+from .desktop.runtime import DesktopRuntime
+from .desktop.targets import task_backends
+from .desktop.tools import TREE_TOOLS
+from .desktop.system import SYSTEM_TOOLS
 
 _TOOL_STREAM: contextvars.ContextVar[Callable[[str], None] | None] = (
     contextvars.ContextVar("clavis_tool_stream", default=None))
@@ -100,6 +103,7 @@ class ToolServices:
     grounding: Any = None
     stream_command: Callable[..., dict] | None = None
     delegate_subagents: Callable[..., dict] | None = None
+    desktop: DesktopRuntime | None = None
 
 
 def parse_tool_arguments(value: Any) -> dict:
@@ -218,18 +222,9 @@ def _tool_read_attachment(services: ToolServices, name: str, config: dict, argum
                                    "truncated": truncated,
                                    "text": data.decode("utf-8", "replace")}}
 
-def _tool_list_installed_apps(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    query = str(arguments.get("query") or "").strip()
-    try:
-        limit = int(arguments.get("limit") or 60)
-    except (TypeError, ValueError):
-        limit = 60
-    apps = services.search_installed_apps(query, limit)
-    return {"ok": True, "output": apps}
-
 def _tool_app_task(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_android", True):
-        return _tool_error("应用操作未启用")
+    if arguments.get("backend", "auto") not in task_backends(cc):
+        return _tool_error("应用后端未获授权，请显式选择可用后端")
     goal = str(arguments.get("goal") or "").strip()
     if not goal:
         return _tool_error("缺少应用操作目标")
@@ -361,33 +356,6 @@ def _tool_android_input_text(services: ToolServices, name: str, config: dict, ar
     encoded = text.replace(" ", "%s")
     return services.adb(config, ["shell", "input", "text", shlex.quote(encoded)])
 
-def _tool_list_audio_devices(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_audio", True):
-        return _tool_error("音频设备操作未启用")
-    return {"ok": True, "output": services.audio_devices()}
-
-def _tool_set_default_audio_device(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_audio", True):
-        return _tool_error("音频设备操作未启用")
-    sink = str(arguments.get("name") or "").strip()
-    available = {item["name"] for item in services.audio_devices().get("sinks", [])}
-    if sink not in available:
-        return _tool_error("未知音频输出设备；请先调用 list_audio_devices")
-    return services.run_command(["pactl", "set-default-sink", sink], config)
-
-def _tool_set_audio_volume(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_audio", True):
-        return _tool_error("音频设备操作未启用")
-    try:
-        percent = int(arguments.get("percent"))
-    except (TypeError, ValueError):
-        return _tool_error("缺少有效的音量百分比")
-    percent = max(0, min(150, percent))
-    bridged = services.platform_call("set_audio_volume", percent)
-    if bridged is not None:
-        return bridged
-    return services.run_command(["pactl", "set-sink-volume", "@DEFAULT_AUDIO_SINK@", f"{percent}%"], config)
-
 def _tool_capture_screen(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
     if cc.get("allow_translate", True) is False or not services.section_enabled(config, "translation"):
         return _tool_error("屏幕翻译未启用")
@@ -477,207 +445,6 @@ def _tool_list_transfer_devices(services: ToolServices, name: str, config: dict,
                                      port=port)
     return result if result.get("ok") else _tool_error(
         str(result.get("error") or "无法启动接收"))
-
-def _tool_list_windows(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    bridged = services.platform_call("list_windows")
-    if bridged is not None:
-        return bridged
-    result = services.niri_json(["windows"], config)
-    if not result.get("ok"):
-        return result
-    try:
-        windows = json.loads(result.get("output") or "[]")
-        simplified = [{"id": w.get("id"), "title": w.get("title", ""), "app_id": w.get("app_id", ""),
-                       "focused": w.get("is_focused", False), "workspace_id": w.get("workspace_id")}
-                      for w in windows if isinstance(w, dict)]
-        return {"ok": True, "output": simplified}
-    except ValueError:
-        return {"ok": True, "output": result.get("output", "")}
-
-def _tool_list_monitors(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    result = services.niri_json(["outputs"], config)
-    if not result.get("ok"):
-        return result
-    try:
-        outputs = json.loads(result.get("output") or "{}")
-        monitors = [{"name": key,
-                     "focused": bool(value.get("is_focused")),
-                     "width": ((value.get("logical") or {}).get("width")
-                               or (value.get("current_mode") or {}).get("width")),
-                     "height": ((value.get("logical") or {}).get("height")
-                                or (value.get("current_mode") or {}).get("height"))}
-                    for key, value in outputs.items() if isinstance(value, dict)]
-        return {"ok": True, "output": monitors}
-    except ValueError:
-        return {"ok": True, "output": result.get("output", "")}
-
-def _tool_focus_monitor(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    monitor = str(arguments.get("name") or "").strip()
-    direction = str(arguments.get("direction") or "").strip().lower()
-    action = "focus-monitor" if name == "focus_monitor" else "move-window-to-monitor"
-    if monitor:
-        return services.niri_action([action, monitor], config)
-    if direction in ("left", "right", "up", "down", "next", "previous"):
-        return services.niri_action([action + "-" + direction], config)
-    return _tool_error("需要 monitor 名称或方向")
-
-def _tool_focus_window(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    window_id = None
-    try:
-        window_id = int(arguments.get("id"))
-    except (TypeError, ValueError):
-        query = str(arguments.get("title") or arguments.get("query") or "").strip()
-        if query and services.grounding is not None:
-            scene = services.grounding.observe("desktop")
-            found = services.grounding.locate(scene, query)
-            if found is not None:
-                window_id = int((found.state or {}).get("window_id") or 0) or None
-    if not window_id:
-        return _tool_error("缺少有效的窗口 id 或可匹配的窗口标题")
-    bridged = services.platform_call("focus_window", str(window_id))
-    if bridged is not None:
-        return bridged
-    return services.niri_action(["focus-window", "--id", str(window_id)], config)
-
-def _tool_close_window(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    try:
-        window_id = int(arguments.get("id"))
-    except (TypeError, ValueError):
-        return _tool_error("缺少有效的窗口 id")
-    bridged = services.platform_call("close_window", str(window_id))
-    if bridged is not None:
-        return bridged
-    return services.niri_action(["close-window", "--id", str(window_id)], config)
-
-def _tool_toggle_fullscreen(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_windows", True):
-        return _tool_error("窗口操作未启用")
-    try:
-        window_id = int(arguments.get("id"))
-    except (TypeError, ValueError):
-        return _tool_error("缺少有效的窗口 id")
-    return services.niri_action(["fullscreen-window", "--id", str(window_id)], config)
-
-def _tool_open_url(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_launch", True):
-        return _tool_error("启动应用未启用")
-    url = str(arguments.get("url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return _tool_error("只允许打开 http(s) URL")
-    bridged = services.platform_call("open_url", url)
-    if bridged is not None:
-        return bridged
-    return services.niri_action(["spawn", "--", "xdg-open", url], config)
-
-def _tool_key_combo(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_input", True):
-        return _tool_error("输入控制未启用")
-    keys = arguments.get("keys")
-    if not isinstance(keys, list) or not keys:
-        return _tool_error("keys 必须是键名数组")
-    names = [str(item).strip().lower() for item in keys if str(item).strip()]
-    modifiers = {"ctrl", "shift", "alt", "super", "meta"}
-    mods = [item for item in names if item in modifiers]
-    normal = [item for item in names if item not in modifiers]
-    if len(normal) != 1:
-        return _tool_error("快捷键需要且只能有一个普通键")
-    command = ["wtype"]
-    for mod in mods:
-        command += ["-M", "logo" if mod in ("super", "meta") else mod]
-    command += ["-k", normal[0]]
-    for mod in reversed(mods):
-        command += ["-m", "logo" if mod in ("super", "meta") else mod]
-    return services.run_command(command, config)
-
-def _tool_desktop_move(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_input", True):
-        return _tool_error("输入控制未启用")
-    try:
-        x = int(arguments.get("x"))
-        y = int(arguments.get("y"))
-    except (TypeError, ValueError):
-        query = str(arguments.get("query") or arguments.get("title") or "").strip()
-        element = None
-        if query and services.grounding is not None:
-            scene = services.grounding.observe("desktop")
-            element = services.grounding.locate(scene, query)
-        center = (element.center if element is not None else (0, 0))
-        if not center or center == (0, 0):
-            return _tool_error("缺少有效的屏幕坐标或可定位的桌面控件")
-        x, y = int(center[0]), int(center[1])
-    moved = services.run_command(["ydotool", "mousemove", "--absolute", str(x), str(y)], config)
-    if not moved.get("ok"):
-        return _tool_error("无法移动指针：需要运行 ydotoold（" + str(moved.get("error") or "") + "）")
-    if name == "desktop_move":
-        return moved
-    button = str(arguments.get("button") or "left").lower()
-    code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(button, "0xC0")
-    return services.run_command(["ydotool", "click", code], config)
-
-def _tool_type_text(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_input", True):
-        return _tool_error("键盘输入未启用")
-    text = str(arguments.get("text") or "")
-    if not text:
-        return _tool_error("没有要输入的文本")
-    bridged = services.platform_call("type_text", text)
-    if bridged is not None:
-        return bridged
-    return services.run_command(["wtype", "--", text], config)
-
-def _tool_press_key(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_input", True):
-        return _tool_error("键盘输入未启用")
-    key = str(arguments.get("key") or "").strip()
-    if not re.match(r"^[A-Za-z0-9_+\-]+$", key):
-        return _tool_error("无效的按键名称")
-    bridged = services.platform_call("press_key", key)
-    if bridged is not None:
-        return bridged
-    return services.run_command(["wtype", "-k", key], config)
-
-def _tool_set_clipboard(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_clipboard", True):
-        return _tool_error("剪贴板操作未启用")
-    bridged = services.platform_call("set_clipboard", str(arguments.get("text") or ""))
-    if bridged is not None:
-        return bridged
-    return services.run_command(["wl-copy"], config, input_text=str(arguments.get("text") or ""))
-
-def _tool_get_clipboard(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_clipboard", True):
-        return _tool_error("剪贴板操作未启用")
-    bridged = services.platform_call("get_clipboard")
-    result = bridged if bridged is not None else services.run_command(
-        ["wl-paste", "--no-newline"], config)
-    if isinstance(result, dict) and result.get("ok") is True:
-        text = str(result.get("output") or "")
-        if not text.strip():
-            result = {**result, "output": "（剪贴板为空）"}
-    return result
-
-def _tool_read_focused_app_text(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
-    if not cc.get("allow_clipboard", True) or not cc.get("allow_input", True):
-        return _tool_error("需要同时开启输入和剪贴板权限")
-    try:
-        window_id = int(arguments.get("window_id")) if arguments.get("window_id") else None
-    except (TypeError, ValueError):
-        window_id = None
-    try:
-        limit = int(arguments.get("max_chars") or 24000)
-    except (TypeError, ValueError):
-        limit = 24000
-    return services.read_focused_text(config, window_id, max(1000, min(120000, limit)))
 
 def _tool_office(services: ToolServices, name: str, config: dict, arguments: dict, session_id: str, cc: dict) -> dict:
     if not cc.get("allow_documents", True):
@@ -841,6 +608,8 @@ _EARLY_TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
 }
 
 _TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
+    **TREE_TOOLS,
+    **SYSTEM_TOOLS,
     "analyze_image": _tool_analyze_image,
     "android_current_activity": _tool_android_current_activity,
     "android_find_and_tap": _tool_android_find_and_tap,
@@ -855,36 +624,16 @@ _TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     "annotate_document": _tool_annotate_document,
     "app_task": _tool_app_task,
     "capture_screen": _tool_capture_screen,
-    "close_window": _tool_close_window,
     "create_document": _tool_create_document,
     "delegate_subagents": _tool_delegate_subagents,
-    "desktop_click": _tool_desktop_move,
-    "desktop_move": _tool_desktop_move,
-    "focus_monitor": _tool_focus_monitor,
-    "focus_window": _tool_focus_window,
-    "get_clipboard": _tool_get_clipboard,
-    "key_combo": _tool_key_combo,
-    "list_audio_devices": _tool_list_audio_devices,
-    "list_installed_apps": _tool_list_installed_apps,
-    "list_monitors": _tool_list_monitors,
     "list_transfer_devices": _tool_list_transfer_devices,
-    "list_windows": _tool_list_windows,
-    "move_window_to_monitor": _tool_focus_monitor,
-    "open_url": _tool_open_url,
-    "press_key": _tool_press_key,
     "pull_file_from_device": _tool_list_transfer_devices,
-    "read_focused_app_text": _tool_read_focused_app_text,
     "read_url": _tool_read_url,
     "receive_files_from_phone": _tool_list_transfer_devices,
     "run_shell": _tool_run_shell,
     "send_file_to_device": _tool_list_transfer_devices,
-    "set_audio_volume": _tool_set_audio_volume,
-    "set_clipboard": _tool_set_clipboard,
-    "set_default_audio_device": _tool_set_default_audio_device,
-    "toggle_fullscreen": _tool_toggle_fullscreen,
     "translate_screen": _tool_capture_screen,
     "translate_text": _tool_capture_screen,
-    "type_text": _tool_type_text,
     "web_search": _tool_web_search,
 }
 

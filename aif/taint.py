@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 UNTRUSTED_SOURCES = frozenset({
+    "desktop_ui_tree",
     "web_search", "read_url", "read_attachment", "read_artifact",
     "get_clipboard", "read_focused_app_text", "android_ui_dump",
     "android_screenshot", "capture_screen", "analyze_image", "ocr_image",
@@ -20,6 +21,7 @@ UNTRUSTED_SOURCES = frozenset({
 })
 
 SIDE_EFFECTS = frozenset({
+    "desktop_ui_action",
     "set_clipboard", "type_text", "press_key", "key_combo", "open_url",
     "open_app", "run_shell", "send_file_to_device", "pull_file_from_device",
     "receive_files_from_phone", "android_tap", "android_swipe",

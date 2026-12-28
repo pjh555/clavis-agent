@@ -46,6 +46,13 @@ from config_store import ConfigStore, deep_merge, migrate_config
 
 from aif import protocol as aip
 from aif.artifacts import ArtifactStore
+from aif.desktop.applications import (
+    find_installed_app, installed_apps, search_installed_apps,
+)
+from aif.desktop.runtime import DesktopRuntime
+from aif.desktop.targets import matches, mentioned_app, select_window
+from aif.desktop.selection import read_focused_text
+from aif.platform.linux import LinuxWaylandPlatform, graphical_env as _graphical_env
 from aif.platform_tools import emit_tool_output, stream_sink_active
 from aif.agents import AgentPluginLoader
 from aif.cognitive.base import ModelRequest, ProviderError
@@ -221,154 +228,8 @@ def _unix_socket_path() -> Path:
     return base / "clavis-agent.sock"
 
 
-APP_CACHE_LOCK = threading.RLock()
-APP_CACHE = {"time": 0.0, "apps": []}
-APP_CACHE_TTL = 15.0
-
-
-def _desktop_dirs() -> list[Path]:
-    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    data_dirs = [Path(item) for item in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if item]
-    dirs = [data_home / "applications"] + [item / "applications" for item in data_dirs]
-    dirs += [
-        Path("/var/lib/flatpak/exports/share/applications"),
-        Path.home() / ".local/share/flatpak/exports/share/applications",
-        Path("/var/lib/snapd/desktop/applications"),
-    ]
-    seen = set()
-    result = []
-    for directory in dirs:
-        key = str(directory)
-        if key not in seen:
-            seen.add(key)
-            result.append(directory)
-    return result
-
-
-def _desktop_value(section: dict, key: str) -> str:
-    for candidate in (f"{key}[zh_CN]", f"{key}[zh]", f"{key}[en_US]", key):
-        value = section.get(candidate)
-        if value:
-            return value
-    return ""
-
-
-def _parse_desktop_entry(path: Path) -> dict | None:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    section = {}
-    in_desktop = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            in_desktop = line == "[Desktop Entry]"
-            continue
-        if not in_desktop or not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        section[key.strip()] = value.strip()
-    if section.get("Type", "Application") != "Application":
-        return None
-    if section.get("Hidden", "false").lower() == "true":
-        return None
-    if section.get("NoDisplay", "false").lower() == "true":
-        return None
-    name = _desktop_value(section, "Name").strip()
-    exec_line = _desktop_value(section, "Exec").strip()
-    if not name or not exec_line:
-        return None
-    # Strip desktop field codes such as %U, %F, %i, %c; keep the command
-    # useful for the fallback spawn path.
-    command = re.sub(r"%[a-zA-Z]", "", exec_line).replace("%%", "%").strip()
-    return {
-        "id": path.name,
-        "name": name,
-        "command": command,
-        "icon": _desktop_value(section, "Icon"),
-        "terminal": section.get("Terminal", "false").lower() == "true",
-        "startup_wm_class": section.get("StartupWMClass", ""),
-        "path": str(path),
-    }
-
-
-def installed_apps() -> list[dict]:
-    now = time.monotonic()
-    with APP_CACHE_LOCK:
-        if now - APP_CACHE["time"] < APP_CACHE_TTL and APP_CACHE["apps"]:
-            return [dict(item) for item in APP_CACHE["apps"]]
-        apps = []
-        seen = set()
-        for directory in _desktop_dirs():
-            if not directory.is_dir():
-                continue
-            for path in sorted(directory.glob("*.desktop")):
-                entry = _parse_desktop_entry(path)
-                if not entry:
-                    continue
-                key = (entry["id"], entry["name"], entry["command"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                apps.append(entry)
-        apps.sort(key=lambda item: (item["name"].casefold(), item["id"]))
-        APP_CACHE["apps"] = apps
-        APP_CACHE["time"] = now
-        return [dict(item) for item in apps]
-
-
-def search_installed_apps(query: str = "", limit: int = 60) -> list[dict]:
-    needle = str(query or "").strip().casefold()
-    apps = installed_apps()
-    if needle:
-        apps = [app for app in apps if needle in app["name"].casefold() or needle in app["id"].casefold()
-                or needle in app["command"].casefold()]
-    return apps[:max(1, min(120, int(limit or 60)))]
-
-
-def find_installed_app(target: str) -> dict | None:
-    target = str(target or "").strip()
-    if not target:
-        return None
-    apps = installed_apps()
-    for app in apps:
-        if app["id"] == target:
-            return app
-    for app in apps:
-        if app["name"] == target:
-            return app
-    matches = search_installed_apps(target, 1)
-    return matches[0] if matches else None
-
-
 def _audio_devices() -> dict:
-    result = _run_command(["pactl", "-f", "json", "list", "sinks"], {})
-    sinks = []
-    if result.get("ok"):
-        raw = result.get("output") or "[]"
-        start = raw.find("[")
-        end = raw.rfind("]")
-        if start >= 0 and end > start:
-            raw = raw[start:end + 1]
-        try:
-            for item in json.loads(raw):
-                if not isinstance(item, dict):
-                    continue
-                volumes = item.get("volume") or {}
-                first_volume = next(iter(volumes.values()), {}) if isinstance(volumes, dict) else {}
-                sinks.append({
-                    "id": item.get("index"),
-                    "name": item.get("name", ""),
-                    "description": item.get("description", ""),
-                    "mute": bool(item.get("mute", False)),
-                    "volume": first_volume.get("value_percent", ""),
-                })
-        except ValueError:
-            pass
-    default_result = _run_command(["pactl", "get-default-sink"], {})
-    return {"sinks": sinks,
-            "default": default_result.get("output", "").strip() if default_result.get("ok") else ""}
+    return LinuxWaylandPlatform().audio_devices()
 
 
 def _activity_media() -> dict:
@@ -500,8 +361,6 @@ def _build_verified_ledger() -> VerifiedStateLedger:
 
 
 _ANDROID_ACTIVITY_LOCK = threading.RLock()
-
-
 
 
 _MPRIS_CACHE: dict = {}
@@ -691,10 +550,6 @@ def _build_interaction_runtime() -> InteractionRuntime:
     return application().runtime
 
 
-
-
-
-
 _SITUATION_CACHE: dict = {}
 
 
@@ -704,7 +559,7 @@ def environment_context(config: dict) -> str:
              + "；会话：" + (os.environ.get("XDG_SESSION_TYPE") or "wayland")]
     if apps:
         app_list = ", ".join(f"{app['name']} [{app['id']}]" for app in apps[:80])
-        lines.append("已安装应用（可通过 list_installed_apps 搜索，通过 app_task 操作）：" + app_list)
+        lines.append("已安装应用（可通过 list_installed_apps 搜索，通过 open_app 启动）：" + app_list)
     focused = _focused_window_info(config)
     identity = resolve_app(focused, apps)
     if identity.app_id or identity.title:
@@ -823,22 +678,6 @@ def _adb(config: dict, args: list[str]) -> dict:
     if not serial:
         return _tool_error("没有可用的 ADB Android 设备")
     return _run_command(["adb", "-s", serial] + args, config)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 @lru_cache(maxsize=1)
@@ -995,30 +834,6 @@ def _android_screenshot(*args, **kwargs):
     return _android_ops._android_screenshot(android_operator_services(), *args, **kwargs)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _mobile_device(*args, **kwargs):
     return _android_ops._mobile_device(android_operator_services(), *args, **kwargs)
 
@@ -1084,119 +899,26 @@ def _node_click_point(*args, **kwargs):
 
 
 def _desktop_app_for(goal: str) -> dict | None:
-    """Find the longest installed desktop app name mentioned in a goal."""
-    text = str(goal or "").casefold()
-    best = None
-    best_score = 0
-    for app in installed_apps():
-        name = str(app.get("name") or "")
-        app_id = str(app.get("id") or "")
-        for token in (name.casefold(), app_id.casefold()):
-            if token and token in text and len(token) > best_score:
-                best, best_score = app, len(token)
-    return best
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    return mentioned_app(goal, installed_apps())
 
 
 def _desktop_window_for(config: dict, app: dict) -> dict | None:
-    result = _niri_json(["windows"], config)
-    if not result.get("ok"):
-        return None
-    try:
-        windows = json.loads(result.get("output") or "[]")
-    except ValueError:
-        return None
-    app_id = str(app.get("id") or "")
-    name = str(app.get("name") or "")
-    for window in windows:
-        if not isinstance(window, dict):
-            continue
-        wid = str(window.get("app_id") or "")
-        title = str(window.get("title") or "")
-        if (app_id and app_id in wid) or (name and (name in title or name in wid)):
-            return window
-    return None
+    return select_window(_niri_windows(config), app)
 
 
 def _desktop_focus_is_app(config: dict, app: dict | None) -> bool:
-    if not app:
-        return True
-    info = _focused_window_info(config)
-    app_id = str(app.get("id") or "")
-    name = str(app.get("name") or "")
-    focused_id = str(info.get("app_id") or "")
-    title = str(info.get("title") or "")
-    return bool((app_id and app_id in focused_id)
-                or (name and (name in title or name in focused_id)))
+    return not app or matches(_focused_window_info(config), app)
 
 
 def _desktop_goal_verified(config: dict, app: dict | None, goal: str,
                            observation: dict) -> bool:
+    # Verification must not change focus, copy a URL or read stale clipboard data.
+    window = observation.get("window") or {}
+    if app and not matches(window, app):
+        return False
     query = _goal_query(goal)
-    window = observation.get("window") if isinstance(observation, dict) else {}
-    title = str((window or {}).get("title") or "")
-    if query and query.casefold() in title.casefold():
-        return True
-    # Browsers expose the current URL through the address bar. This is a
-    # universal browser affordance, not a per-site rule.
-    app_id = str((app or {}).get("id") or "").lower()
-    app_title = str((window or {}).get("app_id") or "").lower()
-    is_browser = any(token in app_id + " " + app_title
-                     for token in ("chrome", "chromium", "firefox", "browser"))
-    if query and is_browser:
-        _send_key(config, "l", ("ctrl",))
-        time.sleep(0.15)
-        _send_key(config, "c", ("ctrl",))
-        time.sleep(0.25)
-        current = _clipboard_text(config)
-        if query.casefold() in urllib.parse.unquote(current).casefold():
-            return True
-    return False
+    title = urllib.parse.unquote(str(window.get("title") or ""))
+    return bool(query and query.casefold() in title.casefold())
 
 
 def _desktop_observe(config: dict) -> dict:
@@ -1287,57 +1009,12 @@ def _desktop_semantic_plan(config: dict, goal: str, observation: dict,
         return {"ok": False, "error": "无法解析桌面操作计划"}
 
 
-def _clipboard_prepare(text: str) -> bool:
-    """Put text on the Wayland clipboard without blocking on the owner process."""
-    try:
-        process = subprocess.Popen(
-            ["wl-copy", "--paste-once"], stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=_graphical_env())
-        process.stdin.write(str(text).encode("utf-8"))
-        process.stdin.close()
-        return True
-    except Exception:
-        return False
-
-
 def _desktop_type_text(config: dict, text: str) -> dict:
-    info = _focused_window_info(config)
-    app_id = str(info.get("app_id") or "").lower()
-    # wtype handles Unicode directly in WeChat/Electron editors. Terminal
-    # emulators use clipboard paste because their shell may interpret keys.
-    is_terminal = any(token in app_id for token in ("alacritty", "kitty", "terminal", "luma"))
-    if is_terminal and _clipboard_prepare(text):
-        time.sleep(0.25)
-        pasted = _send_key(config, "v", ("ctrl", "shift"))
-        if pasted.get("ok"):
-            return pasted
-    result = _run_command(["wtype", "--", text], config)
-    if result.get("ok"):
-        return result
-    if not is_terminal and _clipboard_prepare(text):
-        time.sleep(0.25)
-        pasted = _send_key(config, "v", ("ctrl",))
-        if pasted.get("ok"):
-            return pasted
-    if "wps" in app_id or "wpsoffice" in app_id:
-        return _run_command(["xdotool", "type", "--clearmodifiers", "--delay", "1", text], config)
-    # Xwayland apps may not accept wtype; try the X11 fallback.
-    return _run_command(["xdotool", "type", "--clearmodifiers", "--delay", "1", text], config)
+    return _execute_tool("type_text", {"text": text}, config)
 
 
 def _desktop_click(config: dict, x: int, y: int) -> dict:
-    result = _run_command(["ydotool", "mousemove", "--absolute", str(x), str(y)], config)
-    if result.get("ok"):
-        clicked = _run_command(["ydotool", "click", "0xC0"], config)
-        if clicked.get("ok"):
-            return clicked
-    return _run_command(["xdotool", "mousemove", "--sync", str(x), str(y),
-                         "click", "1"], config)
-
-
-
-
+    return _execute_tool("desktop_click", {"x": x, "y": y}, config)
 
 
 _MESSAGE_GOAL = re.compile(
@@ -1360,58 +1037,41 @@ _APP_RISK_WORDS = re.compile(
     r"\b(?:send|message|pay|buy|delete|transfer|call)\b", re.I)
 
 
-def _desktop_clear_field(config: dict) -> None:
-    _send_key(config, "a", ("ctrl",))
-    time.sleep(0.1)
-    _run_command(["wtype", "-k", "BackSpace"], config)
-    time.sleep(0.1)
-
-
 def _desktop_message_flow(config: dict, app: dict, goal: str,
                           confirm: bool = False) -> dict | None:
-    """Generic IM compose flow: search contact, open chat, type text.
-
-    The final Enter (send) is only issued when the caller explicitly passes a
-    send-confirmed goal; the default path leaves the message as a draft.
-    """
     message = _parse_message_goal(goal)
     if not message:
         return None
     window = _desktop_window_for(config, app)
     if not window:
-        return None
-    _niri_action(["focus-window", "--id", str(window.get("id"))], config)
-    time.sleep(0.3)
-    # Search shortcut is a conventional affordance in desktop IM clients.
-    search = _send_key(config, "f", ("ctrl",))
-    time.sleep(0.3)
-    _desktop_clear_field(config)
-    typed_contact = _desktop_type_text(config, message["contact"])
-    time.sleep(0.4)
-    _send_key(config, "Return")
-    time.sleep(1.2)
-    _desktop_clear_field(config)
-    typed_message = _desktop_type_text(config, message["text"])
-    wants_send = bool(re.search(r"发送|发一句|发消息|send|message", goal, re.I))
-    if wants_send and confirm:
-        time.sleep(0.2)
-        _send_key(config, "Return")
-        sent = True
-    else:
-        sent = False
-    return {"ok": bool(typed_contact.get("ok") and typed_message.get("ok")),
-            "backend": "desktop", "app": app.get("name") or "",
-            "contact": message["contact"], "text": message["text"],
-            "sent": sent, "draft": not sent,
-            "steps": [{"action": "search_contact", "contact": message["contact"]},
-                      {"action": "type_message", "text": message["text"]},
-                      {"action": "send" if sent else "draft"}]}
-
-
-
-
-
-
+        return _tool_error("无法确认聊天窗口")
+    contact = message["contact"]
+    wants_send = confirm and bool(re.search(r"发送|发一句|发消息|send|message", goal, re.I))
+    steps = []
+    actions = [
+        ("search", lambda: _send_key(config, "f", ("ctrl",)), 0.3),
+        ("select", lambda: _send_key(config, "a", ("ctrl",)), 0.1),
+        ("search_contact", lambda: _desktop_type_text(config, contact), 0.4),
+        ("open_chat", lambda: _send_key(config, "Return"), 1.2),
+        ("type_message", lambda: _desktop_type_text(config, message["text"]), 0.2),
+    ]
+    if wants_send:
+        actions.append(("send", lambda: _send_key(config, "Return"), 0))
+    for action, operation, delay in actions:
+        focus = _focused_window_info(config)
+        if not focus.get("id") or str(focus["id"]) != str(window["id"]):
+            return _tool_error("聊天窗口焦点变化，已停止输入")
+        if action in ("type_message", "send") and contact != str(focus.get("title") or "").strip():
+            return _tool_error("无法从当前聊天窗口确认联系人，已停止输入")
+        result = operation()
+        if not result.get("ok"):
+            return {**result, "backend": "desktop", "steps": steps, "failed_step": action}
+        steps.append({"action": action})
+        if delay:
+            time.sleep(delay)
+    return {"ok": True, "backend": "desktop", "app": app.get("name") or "",
+            "contact": contact, "text": message["text"], "verified": False,
+            "send_requested": wants_send, "draft": not wants_send, "steps": steps}
 
 
 # ---------------------------------------------------------------------------
@@ -1449,12 +1109,6 @@ def _deepseek_provider(config: dict):
             _PROVIDER_CACHE.clear()
             _PROVIDER_CACHE[signature] = provider
         return provider
-
-
-
-
-
-
 
 
 def _prepare_ocr_image(path: str, max_dim: int = 1280) -> tuple[str, int, int]:
@@ -1504,25 +1158,6 @@ def _deepseek_upload_file(config: dict, path: Path, purpose: str) -> str:
     if not file_id:
         raise RuntimeError("文件上传没有返回 file id")
     return file_id
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 _VOICE_RUNTIME: VoiceRuntime | None = None
@@ -1576,32 +1211,6 @@ def _wake_ack() -> dict:
 
 def _voice_stop() -> dict:
     return voice_runtime().stop_voice()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def session_path(session_id: str) -> Path:
@@ -1661,8 +1270,6 @@ def endpoint(base_url: str, style: str) -> str:
     return base if base.endswith("/chat/completions") else base + "/chat/completions"
 
 
-
-
 def _computer_config(config: dict) -> dict:
     value = config.get("computer_control")
     return value if isinstance(value, dict) else {}
@@ -1671,36 +1278,6 @@ def _computer_config(config: dict) -> dict:
 def _section_enabled(config: dict, name: str) -> bool:
     value = config.get(name)
     return not (isinstance(value, dict) and value.get("enabled") is False)
-
-
-def _graphical_env() -> dict:
-    """Recover the Wayland/Niri session environment for systemd user services."""
-    env = os.environ.copy()
-    runtime = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
-    if runtime.is_dir():
-        env["XDG_RUNTIME_DIR"] = str(runtime)
-    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
-    if not env.get("WAYLAND_DISPLAY"):
-        try:
-            sockets = sorted(item.name for item in runtime.glob("wayland-*")
-                             if not item.name.endswith(".lock"))
-        except OSError:
-            sockets = []
-        if sockets:
-            env["WAYLAND_DISPLAY"] = sockets[0]
-    if not env.get("NIRI_SOCKET"):
-        try:
-            sockets = sorted(runtime.glob("niri.*.sock"),
-                             key=lambda item: item.stat().st_mtime, reverse=True)
-        except OSError:
-            sockets = []
-        if sockets:
-            env["NIRI_SOCKET"] = str(sockets[0])
-    if not env.get("AT_SPI_BUS"):
-        bus = runtime / "at-spi" / "bus_0"
-        if bus.exists():
-            env["AT_SPI_BUS"] = f"unix:path={bus}"
-    return env
 
 
 def _run_shell_sandboxed(command: str, config: dict,
@@ -1755,7 +1332,7 @@ def _run_command(command, config: dict, input_text: str | None = None, shell: bo
     cwd = str(cc.get("working_dir") or "").strip() or None
     if cwd:
         cwd = os.path.expanduser(cwd)
-    if (command and str(command[0]) != "wl-copy" and stream_sink_active()):
+    if command and input_text is None and str(command[0]) != "wl-copy" and stream_sink_active():
         result = SandboxManager._stream_process(
             [str(item) for item in command], cwd=cwd or str(Path.home()),
             timeout=timeout, on_output=emit_tool_output, sandbox="host",
@@ -1796,16 +1373,6 @@ def _niri_action(command: list[str], config: dict) -> dict:
     return _run_command(["niri", "msg", "action"] + command, config)
 
 
-def _clipboard_text(config: dict) -> str:
-    result = _run_command(["wl-paste", "--no-newline"], config)
-    return str(result.get("output") or "") if result.get("ok") else ""
-
-
-def _clipboard_set(text: str, config: dict) -> bool:
-    result = _run_command(["wl-copy"], config, input_text=str(text))
-    return bool(result.get("ok"))
-
-
 def _clean_ocr_text(text: str) -> str:
     value = str(text or "")
     value = re.sub(r"<[｜|]ref[｜|]>.*?<[｜|]/ref[｜|]>", " ", value, flags=re.S)
@@ -1817,79 +1384,27 @@ def _clean_ocr_text(text: str) -> str:
 
 
 def _send_key(config: dict, key: str, modifiers: tuple[str, ...] = ()) -> dict:
-    """Send a shortcut to the focused app, using xdotool for Xwayland WPS."""
-    info = _focused_window_info(config)
-    app_id = str(info.get("app_id") or "").lower()
-    if "wps" in app_id or "wpsoffice" in app_id:
-        combo = "+".join(list(modifiers) + [key])
+    cc = _computer_config(config)
+    if not cc.get("enabled", True) or not cc.get("allow_input", True):
+        return _tool_error("输入控制未启用")
+    # WPS runs under XWayland. Select its backend before sending anything.
+    if "wps" in str(_focused_window_info(config).get("app_id") or "").lower():
+        if not all(re.fullmatch(r"[A-Za-z0-9_]+", part) for part in (*modifiers, key)):
+            return _tool_error("无效的快捷键")
+        combo = "+".join((*modifiers, key))
         return _run_command(["xdotool", "key", "--clearmodifiers", combo], config)
-    command = ["wtype"]
-    for modifier in modifiers:
-        command += ["-M", modifier]
-    command += ["-k", key]
-    for modifier in reversed(modifiers):
-        command += ["-m", modifier]
-    return _run_command(command, config)
+    if modifiers:
+        return _execute_tool("key_combo", {"keys": [*modifiers, key]}, config)
+    return _execute_tool("press_key", {"key": key}, config)
 
 
 def _read_focused_app_text(config: dict, window_id: int | None = None,
                            max_chars: int = 24000) -> dict:
-    """Select-all/copy in the focused app, then restore the clipboard."""
-    if window_id is not None:
-        focused = _niri_action(["focus-window", "--id", str(window_id)], config)
-        if not focused.get("ok"):
-            return _tool_error(str(focused.get("error") or "无法聚焦窗口"))
-        time.sleep(0.2)
-    previous = _clipboard_text(config)
-    select_all = _send_key(config, "a", ("ctrl",))
-    if not select_all.get("ok"):
-        return _tool_error("无法发送 Ctrl+A：" + str(select_all.get("error") or ""))
-    time.sleep(0.08)
-    copy = _send_key(config, "c", ("ctrl",))
-    if not copy.get("ok"):
-        return _tool_error("无法发送 Ctrl+C：" + str(copy.get("error") or ""))
-    time.sleep(0.35)
-    text = _clipboard_text(config)
-    # If the browser address bar had focus, Ctrl+A/C copied only the URL.
-    # Escape returns focus to page content; retry once.
-    if len(text.strip()) < 300 and re.match(r"^https?://\S+$", text.strip()):
-        _send_key(config, "Escape")
-        time.sleep(0.15)
-        _send_key(config, "a", ("ctrl",))
-        time.sleep(0.08)
-        _send_key(config, "c", ("ctrl",))
-        time.sleep(0.35)
-        text = _clipboard_text(config)
-    # Collapse the select-all selection so the app doesn't stay fully selected.
-    _send_key(config, "Left")
-    if previous:
-        _clipboard_set(previous, config)
-    else:
-        _run_command(["wl-copy", "--clear"], config)
-    source = "clipboard"
-    if len(text.strip()) < 8:
-        # Many Electron/Web apps do not expose select-all through synthetic
-        # keys. Fall back to screen OCR of the focused window.
-        capture = _screen_capture().capture("", label="app-read")
-        if capture.get("ok"):
-            try:
-                ocr_text, _pages = _deepseek_ocr(load_config(), Path(capture["path"]),
-                                                 "rich_layout_recognition")
-                text = _clean_ocr_text(ocr_text)
-                source = "ocr"
-            except Exception:
-                pass
-    if not text.strip():
-        return _tool_error("没有读取到文字；该应用既不响应 Ctrl+A/Ctrl+C，也无法 OCR")
-    return {"ok": True, "output": {
-        "text": text[:max_chars],
-        "chars": len(text),
-        "truncated": len(text) > max_chars,
-        "clipboard_restored": bool(previous),
-        "source": source,
-    }}
-
-
+    return read_focused_text(
+        LinuxWaylandPlatform(), permissions=_computer_config(config),
+        focused_window=lambda: _focused_window_info(config).get("id"),
+        send_key=lambda key, mods: _send_key(config, key, mods),
+        window_id=window_id, max_chars=max_chars)
 
 
 def _tool_catalog_services() -> ToolCatalogServices:
@@ -2339,36 +1854,6 @@ SKILLS_DIR = Path(os.environ.get(
     "CLAVIS_AGENT_SKILLS", str(Path.home() / ".local/share/clavis-agent/skills")))
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 _MCP_RUNTIME: McpRuntime | None = None
 _MCP_RUNTIME_LOCK = threading.Lock()
 
@@ -2485,8 +1970,6 @@ def _skill_resources(directory: Path) -> list[str]:
     except OSError:
         pass
     return names[:20]
-
-
 
 
 def _apply_mcp_set(name: str, cfg) -> tuple[bool, str]:
@@ -2658,18 +2141,18 @@ def _manage_skill(arguments: dict) -> dict:
 
 
 def _try_platform(method: str, *args: object, **kwargs: object) -> dict | None:
-    """Prefer the real platform adapter; return None to use the legacy helper."""
+    """Fall back only if the adapter did not attempt the operation."""
+    bridge = PlatformToolBridge(aif_runtime().platform)
+    handler = getattr(bridge, method, None)
+    if handler is None:
+        return None
     try:
-        bridge = PlatformToolBridge(aif_runtime().platform)
-        result = getattr(bridge, method)(*args, **kwargs)
-        if isinstance(result, dict) and result.get("ok"):
-            return result
+        result = handler(*args, **kwargs)
     except Exception:
-        pass
-    return None
-
-
-
+        return _tool_error("平台操作结果未知，请重新检查目标状态")
+    if not isinstance(result, dict):
+        return _tool_error("平台操作响应无效")
+    return None if result.get("unsupported") is True else result
 
 
 class UpstreamError(RuntimeError):
@@ -2678,12 +2161,6 @@ class UpstreamError(RuntimeError):
     def __init__(self, message: str, status: int = 0):
         super().__init__(message)
         self.status = int(status or 0)
-
-
-
-
-
-
 
 
 _OCR_GROUNDING_CACHE: dict = {"ts": 0.0, "key": "", "boxes": []}
@@ -2811,12 +2288,17 @@ def _niri_windows(config: dict) -> list[dict]:
         return []
 
 
+# ToolServices is built on each call. Keep snapshots across observe/act invocations.
+_DESKTOP_RUNTIME = DesktopRuntime.linux()
+
+
 def _tool_services() -> ToolServices:
     """Explicit dependencies for the extracted platform tool port."""
     return ToolServices(
         error=_tool_error,
         computer_config=_computer_config,
         platform_call=_try_platform,
+        desktop=_DESKTOP_RUNTIME,
         niri_json=_niri_json,
         niri_action=_niri_action,
         run_command=_run_command,
@@ -3205,15 +2687,11 @@ def _user_content(message: str, prepared: list[dict], style: str):
 MEDIA_PART_TYPES = ("image_url", "input_image", "file", "input_file")
 
 
-
-
 def _content_has_media(content) -> bool:
     if not isinstance(content, list):
         return False
     return any(isinstance(part, dict) and part.get("type") in MEDIA_PART_TYPES
                for part in content)
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -3273,6 +2751,11 @@ def _environment_snapshot(config: dict | None = None) -> dict:
 
 def _approval_target(capability: str, arguments) -> dict | None:
     """Resolve the target again without using the cached model context."""
+    if capability == "desktop_ui_action":
+        return _DESKTOP_RUNTIME.approval_target(
+            str(arguments.get("snapshot_id") or ""), str(arguments.get("node_id") or ""))
+    if capability == "open_app":
+        return {"backend": "desktop", "app_id": str(arguments.get("app_id") or "")}
     config = load_config()
     goal = str(arguments.get("goal") or "").strip()
     app = {}
@@ -3376,8 +2859,6 @@ _VISION_PROVIDER: object | None = None
 _VISION_SIGNATURE: tuple = ()
 
 
-
-
 def surface_services() -> SurfaceServices:
     """Explicit dependencies for surface service construction."""
     return SurfaceServices(
@@ -3402,36 +2883,24 @@ def _writing_service() -> WritingService:
     return _AGENT_RUNTIME.get('surface.writing')
 
 
-
-
 def _document_commands() -> DocumentCommandService:
     return _AGENT_RUNTIME.get('surface.document_commands')
-
-
 
 
 def _office_collaboration() -> OfficeCollaborationService:
     return _AGENT_RUNTIME.get('surface.office')
 
 
-
-
 def _office_image_editor() -> ImageEditService:
     return _AGENT_RUNTIME.get('surface.office_image_editor')
-
-
 
 
 def _screen_capture() -> ScreenCapture:
     return _AGENT_RUNTIME.get('surface.screen_capture')
 
 
-
-
 def _translation_service() -> TranslationService:
     return _AGENT_RUNTIME.get('surface.translation')
-
-
 
 
 def _transfer_manager() -> TransferManager:
@@ -3486,8 +2955,6 @@ def _surface_provider():
     runtime = aif_runtime()
     runtime.refresh()
     return runtime.provider()
-
-
 
 
 def _file_analyzer() -> FileAnalysisService:
@@ -3691,8 +3158,6 @@ def _focused_window_info(config: dict) -> dict:
         return {}
 
 
-
-
 def _document_track(config: dict, *, reset: bool = False) -> dict:
     """Estimate the vertical document scroll between two screen captures."""
     try:
@@ -3878,8 +3343,6 @@ def _document_relocate(config: dict) -> dict:
             "total": len(highlights), "screen": _ANNOTATION_STATE.get("screen", {})}
 
 
-
-
 def _document_annotator() -> DocumentAnnotator:
     return _AGENT_RUNTIME.get('surface.document_annotator')
 
@@ -3926,42 +3389,28 @@ def _publish_annotation(result: dict) -> dict:
     return payload
 
 
-
-
 def _image_analyzer() -> ImageAnalysisService:
     return _AGENT_RUNTIME.get('surface.image_analyzer')
-
-
 
 
 def _intent_suggester() -> IntentSuggestionService:
     return _AGENT_RUNTIME.get('surface.intent_suggester')
 
 
-
-
 def _text_analyzer() -> TextAnalysisService:
     return _AGENT_RUNTIME.get('surface.text_analyzer')
-
-
 
 
 def _guide_service() -> GuideService:
     return _AGENT_RUNTIME.get('surface.guide')
 
 
-
-
 def _clipboard_analyzer() -> ClipboardAnalyzer:
     return _AGENT_RUNTIME.get('surface.clipboard_analyzer')
 
 
-
-
 def _nl_search() -> NaturalLanguageSearch:
     return _AGENT_RUNTIME.get('surface.nl_search')
-
-
 
 
 def _caption_service() -> LiveCaptionService:
@@ -4691,11 +4140,13 @@ def _desktop_guide_execute(goal: str, session_id: str = "") -> dict:
             result = _desktop_click(config, located.x, located.y)
             action = {"action": "click", "text": located.text,
                       "x": located.x, "y": located.y}
-            if text:
+            if text and result.get("ok"):
                 time.sleep(0.2)
-                typed = _desktop_type_text(config, text)
-                action["typed"] = text
-                result = typed if typed.get("ok") else result
+                result = _desktop_type_text(config, text)
+                if result.get("ok"):
+                    action["typed"] = text
+    if not result.get("ok"):
+        return {**step, **result, "status": "failed", "verified": False}
     time.sleep(0.6)
     after = _desktop_observe(config)
     changed = screen_changed(str(observation.get("ocr_text") or ""),
@@ -5279,8 +4730,6 @@ def _finish_daemon_shutdown(servers: DaemonServers) -> bool:
         return False
     _AGENT_RUNTIME.close()
     return True
-
-
 
 
 def _stop_signal(_signum, _frame) -> None:

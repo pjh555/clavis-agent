@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..platform.base import WindowInfo
+
 
 class PlatformToolBridge:
     def __init__(self, platform: Any):
@@ -16,43 +18,50 @@ class PlatformToolBridge:
     def _call(self, method: str, *args: Any, **kwargs: Any) -> dict:
         handler = getattr(self.platform, method, None)
         if not callable(handler):
-            return {"ok": False, "error": f"platform unsupported: {method}"}
+            return {"ok": False, "unsupported": True,
+                    "error": f"platform unsupported: {method}"}
         try:
             result = handler(*args, **kwargs)
         except Exception as error:
             return {"ok": False, "error": str(error)}
-        return result if isinstance(result, dict) else {"ok": True, "output": result}
+        if isinstance(result, dict):
+            if result.get("ok") is True:
+                return result
+            detail = result.get("error") or result.get("stderr") or f"platform {method} failed"
+            return {**result, "ok": False, "error": detail}
+        if result is False or result is None:
+            return {"ok": False, "error": f"platform {method} failed"}
+        return {"ok": True, "output": result}
 
     def list_windows(self) -> dict:
         result = self._call("list_windows")
-        if not result.get("ok") and "output" not in result:
+        if not result["ok"]:
             return result
         raw = result.get("output")
         if not isinstance(raw, list):
             return {"ok": False, "error": "invalid window list"}
         windows = []
         for item in raw:
-            if isinstance(item, dict):
-                windows.append({"id": item.get("id"), "title": item.get("title", ""),
-                                "app_id": item.get("app_id", ""),
-                                "focused": item.get("is_focused", item.get("focused", False)),
-                                "workspace_id": item.get("workspace_id")})
+            if isinstance(item, WindowInfo):
+                windows.append(item.as_dict())
+            elif isinstance(item, dict) and item.get("id") is not None:
+                windows.append({"id": item["id"], "title": item.get("title") or "",
+                                **({"pid": item["pid"]} if item.get("pid") else {}),
+                                "app_id": item.get("app_id") or "",
+                                "focused": bool(item.get("is_focused", item.get("focused"))),
+                                "workspace_id": item.get("workspace_id", item.get("workspace"))})
             else:
-                windows.append({"id": getattr(item, "id", ""),
-                                "title": getattr(item, "title", ""),
-                                "app_id": getattr(item, "app_id", ""),
-                                "focused": bool(getattr(item, "focused", False)),
-                                "workspace_id": getattr(item, "workspace", "")})
+                return {"ok": False, "error": "invalid window record"}
         return {"ok": True, "output": windows}
 
     def _bool_action(self, method: str, window_id: str) -> dict:
         result = self._call(method, window_id)
-        if result.get("error"):
+        if not result["ok"]:
             return result
-        value = result.get("output", result.get("ok"))
-        if value:
-            return {"ok": True, "output": value if isinstance(value, str) else method}
-        return {"ok": False, "error": f"platform {method} failed"}
+        value = result.get("output", True)
+        if not value:
+            return {"ok": False, "error": f"platform {method} failed"}
+        return {"ok": True, "output": value if isinstance(value, str) else method}
 
     def focus_window(self, window_id: str) -> dict:
         return self._bool_action("focus_window", window_id)
@@ -71,9 +80,14 @@ class PlatformToolBridge:
 
     def get_clipboard(self) -> dict:
         result = self._call("clipboard_get")
-        if result.get("error"):
+        if not result["ok"]:
             return result
-        return {"ok": True, "output": str(result.get("output") or "")}
+        if not isinstance(result.get("output"), str):
+            return {"ok": False, "error": "invalid clipboard result"}
+        return {"ok": True, "output": result["output"]}
+
+    def open_app(self, desktop_id: str) -> dict:
+        return self._call("open_app", desktop_id=desktop_id)
 
     def open_url(self, url: str) -> dict:
         return self._call("open_url", url)
@@ -85,7 +99,7 @@ class PlatformToolBridge:
     # daemon helper because it handles CJK input and the full keycode table.
     def android_current_activity(self) -> dict:
         result = self._call("current_activity")
-        if result.get("error"):
+        if not result["ok"]:
             return result
         text = str(result.get("output") or "").strip()
         return {"ok": True, "output": text or "unknown"}

@@ -18,6 +18,12 @@ class WindowInfo:
     focused: bool = False
     workspace: str = ""
     bounds: dict[str, Any] = field(default_factory=dict)
+    pid: int | None = None
+
+    def as_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "app_id": self.app_id,
+                "focused": self.focused, "workspace_id": self.workspace,
+                **({"pid": self.pid} if self.pid else {})}
 
 
 @dataclass

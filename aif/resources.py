@@ -8,6 +8,7 @@ from typing import Iterator
 
 
 _DESKTOP = frozenset({
+    "desktop_ui_action", "desktop_ui_tree",
     "open_app", "open_url", "focus_window", "close_window", "toggle_fullscreen",
     "focus_monitor", "move_window_to_monitor", "type_text", "press_key", "key_combo",
     "desktop_move", "desktop_click", "read_focused_app_text", "get_clipboard",

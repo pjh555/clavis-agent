@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from .clipboard import is_secret
+
 _USEFUL_ROLES = {
     "frame", "window", "dialog", "panel", "push button", "toggle button",
-    "check box", "radio button", "text", "entry", "password text",
+    "check box", "radio button", "text", "entry",
     "label", "menu item", "combo box", "list item", "table cell",
     "page tab", "tool bar", "scroll bar", "status bar", "alert",
 }
@@ -28,6 +30,20 @@ def _desktop():
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi  # type: ignore
     return Atspi, Atspi.get_desktop(0)
+
+
+def _protected(node: Any, role: str) -> bool:
+    """Check privacy markers before asking for labels or walking descendants."""
+    if not role or any(word in role.casefold() for word in ("password", "protected", "secret")):
+        return True
+    if role in {"entry", "text", "editable text", "combo box"} and hasattr(node, "get_attributes"):
+        attrs = node.get_attributes() or {}
+        for key in ("text-input-type", "input-type", "type", "autocomplete"):
+            if str(attrs.get(key, "")).casefold() in {
+                "password", "current-password", "new-password", "one-time-code", "cc-csc",
+            }:
+                return True
+    return False
 
 
 def observe(*, limit: int = 6000, max_nodes: int = 400,
@@ -87,8 +103,12 @@ def observe(*, limit: int = 6000, max_nodes: int = 400,
         nonlocal truncated, unknown, chars
         try:
             role = str(node.get_role_name() or "")
+            if _protected(node, role):
+                return
             name = str(node.get_name() or "").strip()
             description = str(node.get_description() or "").strip()
+            if is_secret(name) or is_secret(description):
+                return
         except Exception:
             unknown += 1
             return

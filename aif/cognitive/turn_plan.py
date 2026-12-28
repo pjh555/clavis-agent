@@ -15,6 +15,7 @@ import re
 import uuid
 from typing import Any, Iterable, Mapping
 
+from ..desktop.targets import needs_tree
 from ..planning import Budget, NodeKind, PlanNode, Postcondition, TaskPlan
 from ..planning.planner import capability_names
 from ..protocol import ActionPlan, Intent, IntentKind
@@ -51,6 +52,8 @@ class TurnPlanCompiler:
                 context: Mapping[str, Any] | None = None,
                 use_planner: bool = True) -> TaskPlan:
         goal = str(goal or "").strip()
+        if needs_tree(goal):
+            return self.agent(goal)
         direct = bool(action_plan.steps) and bool(action_plan.direct)
         multi_clause = len(TaskChecklist.from_goal(goal).items) > 1
         windows = (self.list_windows(goal, tools)

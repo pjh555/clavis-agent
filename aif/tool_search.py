@@ -17,6 +17,7 @@ from typing import Any, Iterable, Mapping
 # host extensions do not silently disappear.
 CORE_TOOLS = frozenset({
     "tool_search",
+    "desktop_ui_tree", "desktop_ui_action", "open_app",
     "list_windows",
     "list_installed_apps",
     "focus_window",

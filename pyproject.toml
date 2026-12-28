@@ -21,9 +21,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = []
+qt-test = ["PySide6-Essentials>=6.8"]
 
 [tool.setuptools]
-scripts = ["clavis-agentd.py"]
+script-files = ["clavis-agentd.py"]
+py-modules = ["config_store"]
 
 [tool.setuptools.packages.find]
 include = ["aif*"]
+
+[tool.setuptools.package-data]
+"aif.desktop" = ["qml/*.qml"]

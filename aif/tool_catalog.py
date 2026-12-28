@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .desktop.targets import task_backends
+from .desktop.tools import register_tree_tools
 from .platform_tools import EARLY_TOOL_HANDLERS, TOOL_HANDLERS
 
 
@@ -36,13 +38,14 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
         specs.append({"type": "function", "function": {"name": name, "description": description,
                                                          "parameters": parameters}})
 
-    add("list_installed_apps", "List or search applications installed in the user's desktop environment. "
-        "Use this before opening an app when the user mentions an application by name; installed apps may "
-        "not have an open window yet.",
-        {"type": "object", "properties": {"query": {"type": "string",
-                                                    "description": "Optional name/id substring, e.g. QQ音乐"},
-                                          "limit": {"type": "integer", "description": "Maximum results"}},
-         "additionalProperties": False})
+    if cc.get("allow_launch", True):
+        add("list_installed_apps", "List or search applications installed in the user's desktop environment. "
+            "Use this before opening an app when the user mentions an application by name; installed apps may "
+            "not have an open window yet.",
+            {"type": "object", "properties": {"query": {"type": "string",
+                                                        "description": "Optional name/id substring, e.g. QQ音乐"},
+                                              "limit": {"type": "integer", "description": "Maximum results"}},
+             "additionalProperties": False})
 
     if cc.get("allow_android", True):
         add("android_list_apps", "List Android/Droidloom applications and their package/component names.",
@@ -79,16 +82,6 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
         add("android_screenshot", "Capture a screenshot of the current Android app and return the local "
             "PNG path. The image can be inspected by the user or a vision-capable model.",
             {"type": "object", "properties": {}, "additionalProperties": False})
-        add("app_task", "Complete a multi-step app goal, not just open an app. Use this for requests "
-            "like '打开QQ音乐播放许嵩的歌', '在QQ里搜索并打开...' or other open/search/tap/type/play "
-            "flows. It plans and executes steps, observes after each step, handles common Android "
-            "app popups, and verifies playback when possible. Risky goals pause for user approval. "
-            "Prefer desktop-specific tools for WPS.",
-            {"type": "object", "properties": {
-                "goal": {"type": "string", "description": "Complete app goal in natural language"},
-                "backend": {"type": "string", "enum": ["auto", "android", "desktop"], "description": "Optional backend; auto chooses Android for mobile apps"},
-                "max_steps": {"type": "integer", "minimum": 1, "maximum": 12}},
-             "required": ["goal"], "additionalProperties": False})
         add("android_semantic", "Operate the current Android app from a natural-language goal. "
             "It reads the accessibility tree (mobile-mcp when available, ADB uiautomator fallback), "
             "plans one precise step, executes it, and returns the next screen. Call it repeatedly for "
@@ -98,8 +91,23 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
                 "goal": {"type": "string", "description": "User goal, e.g. 打开QQ并点击切换账号"}},
              "required": ["goal"], "additionalProperties": False})
 
+    backends = task_backends(cc)
+    if backends:
+        add("app_task", "Complete a multi-step app goal, not just open an app. Use this for requests "
+            "like '打开QQ音乐播放许嵩的歌', '在QQ里搜索并打开...' or other open/search/tap/type/play "
+            "flows. It plans and executes steps, observes after each step, handles common Android "
+            "app popups, and verifies playback when possible. Risky goals pause for user approval. "
+            "For structured desktop controls use desktop_ui_tree and desktop_ui_action first.",
+            {"type": "object", "properties": {
+                "goal": {"type": "string", "description": "Complete app goal in natural language"},
+                "backend": {"type": "string", "enum": backends, "description": "Optional backend; auto chooses Android for mobile apps"},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 12}},
+             "required": ["goal"] if "auto" in backends else ["goal", "backend"], "additionalProperties": False})
+
+    register_tree_tools(add, cc)
     if cc.get("allow_windows", True):
-        add("list_windows", "List open Niri windows with their id, title, app_id and focused state. "
+        add("list_windows", "List open Niri windows with id, title, app_id, focused state and pid when available. "
+            "Use pid:<pid> to inspect a specific application with desktop_ui_tree. "
             "Call this before focusing or closing a window.",
             {"type": "object", "properties": {}, "additionalProperties": False})
         add("list_monitors", "List connected monitors/outputs with name, size and focused state. "
@@ -129,6 +137,9 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
              "required": ["id"], "additionalProperties": False})
 
     if cc.get("allow_launch", True):
+        add("open_app", "Launch one installed application by exact desktop ID or name from list_installed_apps.",
+            {"type": "object", "properties": {"app_id": {"type": "string", "minLength": 1}},
+             "required": ["app_id"], "additionalProperties": False})
         add("open_url", "Open a URL in the user's default browser.",
             {"type": "object", "properties": {"url": {"type": "string", "description": "http(s) URL"}},
              "required": ["url"], "additionalProperties": False})
