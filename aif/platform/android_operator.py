@@ -801,7 +801,7 @@ def _android_search_flow(services: AndroidOperatorServices, config: dict, device
     search affordance and a query are visible/extractable; otherwise the
     planner continues normally.
     """
-    query = _goal_query(services, goal)
+    query = _goal_query(goal)
     if not query:
         return observation, []
     height = int((observation.get("screen") or [0, 1080])[1])
@@ -838,7 +838,7 @@ def _android_search_flow(services: AndroidOperatorServices, config: dict, device
 
 def _android_pick_result(services: AndroidOperatorServices, config: dict, device: str, goal: str,
                          observation: dict) -> tuple[dict, list[dict]]:
-    query = _goal_query(services, goal)
+    query = _goal_query(goal)
     if not query:
         return observation, []
     height = int((observation.get("screen") or [0, 1080])[1])
@@ -898,16 +898,6 @@ def _android_media_state(services: AndroidOperatorServices, config: dict) -> dic
         description = match.group(1).strip()
         title = description.split(",", 1)[0].strip()
     return {"playing": playing, "title": title, "description": description}
-
-def _android_tap_at(services: AndroidOperatorServices, config: dict, device: str, x_ratio: float, y_ratio: float) -> dict:
-    width, height = _mobile_screen_size(services, config, device)
-    x = int(width * x_ratio)
-    y = int(height * y_ratio)
-    mcp = _mobile_mcp_call(services, "mobile_click_on_screen_at_coordinates",
-                           {"device": device, "x": x, "y": y})
-    if mcp.get("ok") or not mcp.get("not_dispatched") or mcp.get("uncertain"):
-        return mcp
-    return services.adb(config, ["shell", "input", "tap", str(x), str(y)])
 
 def _android_dismiss_overlay(services: AndroidOperatorServices, config: dict, device: str, observation: dict) -> tuple[dict, dict | None]:
     """Dismiss generic modal/splash overlays without app-specific branches."""
@@ -1992,7 +1982,7 @@ def _android_app_task_bound(services, config, device, goal, *, max_steps, confir
                 observation = search_obs
                 search_attempted = True
                 if not _goal_wants_result(services, goal):
-                    query = _goal_query(services, goal)
+                    query = _goal_query(goal)
                     if _observation_contains(services, observation, query):
                         completed = True
                         break
@@ -2147,7 +2137,7 @@ def _desktop_app_task(services: AndroidOperatorServices, config: dict, goal: str
     """Compatibility entry point for the standalone desktop operator."""
     return desktop_app_task(
         services, config, goal, max_steps=max_steps, confirm=confirm,
-        query=_goal_query(services, goal), simple_open=_simple_open_goal(services, goal),
+        query=_goal_query(goal), simple_open=_simple_open_goal(services, goal),
         vision_plan=partial(_vision_plan, services, backend="desktop"),
         delegate_task=partial(_android_app_task, services))
 
@@ -2592,7 +2582,7 @@ def _mobile_execute_step(services: AndroidOperatorServices, config: dict, device
         return services.adb(config, ["shell", "input", "keyevent", key])
     return tool_error("不支持的 Android 语义动作")
 
-def _goal_query(services: AndroidOperatorServices, goal: str) -> str:
+def _goal_query(goal: str) -> str:
     """Extract the object of a search/play intent without app-specific rules."""
     match = _GOAL_QUERY.search(str(goal or ""))
     if not match:
@@ -2633,7 +2623,7 @@ def _goal_wants_result(services: AndroidOperatorServices, goal: str) -> bool:
 def _media_matches_goal(services: AndroidOperatorServices, goal: str, media: dict) -> bool:
     if not media.get("playing"):
         return False
-    query = _goal_query(services, goal)
+    query = _goal_query(goal)
     if not query:
         return True
     haystack = " ".join(str(media.get(key) or "") for key in ("title", "description"))

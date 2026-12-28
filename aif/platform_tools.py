@@ -1,9 +1,7 @@
 """Platform tool port: dispatcher and handlers extracted from the daemon.
 
 The daemon supplies every platform action through :class:`ToolServices`; this
-module never imports the daemon or reaches for process-global state.  Keeping
-the mapping here (rather than a growing if/elif chain in the composition
-script) is the first step of the daemon split.
+module never imports the daemon or reaches for process-global state.
 """
 from __future__ import annotations
 
@@ -19,7 +17,6 @@ from typing import Any, Callable, Mapping
 from .action_context import action_cancelled, current_action
 from .desktop.runtime import DesktopRuntime
 from .desktop.targets import task_backends
-from .desktop.tools import TREE_TOOLS
 from .desktop.system import SYSTEM_TOOLS
 
 _TOOL_STREAM: contextvars.ContextVar[Callable[[str], None] | None] = (
@@ -599,7 +596,7 @@ def _tool_delegate_subagents(services: ToolServices, name: str, config: dict,
             done.set()
 
 
-_EARLY_TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
+EARLY_TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     "load_skill": _tool_load_skill,
     "manage_mcp": _tool_manage_mcp,
     "manage_skill": _tool_manage_mcp,
@@ -607,8 +604,7 @@ _EARLY_TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     "read_attachment": _tool_read_attachment,
 }
 
-_TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
-    **TREE_TOOLS,
+TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     **SYSTEM_TOOLS,
     "analyze_image": _tool_analyze_image,
     "android_current_activity": _tool_android_current_activity,
@@ -638,10 +634,6 @@ _TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
 }
 
 
-EARLY_TOOL_HANDLERS = _EARLY_TOOL_HANDLERS
-TOOL_HANDLERS = _TOOL_HANDLERS
-
-
 def execute_tool(services: ToolServices, name: str, arguments: dict,
                  config: dict, session_id: str = "") -> dict:
     """Dispatch one capability call to its registered handler.
@@ -663,7 +655,7 @@ def execute_tool(services: ToolServices, name: str, arguments: dict,
                 "扩展工具未授权：" + name + "（需在 extensions.allowed_tools 中列出）")
         return services.mcp_call(config, name, services.parse_arguments(arguments))
 
-    handler = _EARLY_TOOL_HANDLERS.get(name)
+    handler = EARLY_TOOL_HANDLERS.get(name)
     if handler is not None:
         return handler(services, name, config, arguments, session_id, {})
 
@@ -673,7 +665,7 @@ def execute_tool(services: ToolServices, name: str, arguments: dict,
 
     if name.startswith("office_"):
         return _tool_office(services, name, config, arguments, session_id, cc)
-    handler = _TOOL_HANDLERS.get(name)
+    handler = TOOL_HANDLERS.get(name)
     if handler is not None:
         return handler(services, name, config, arguments, session_id, cc)
     return services.error("未知工具：" + name)

@@ -10,36 +10,24 @@ protocol, so it can use OpenAI, DeepSeek, or a local gateway.
 """
 from __future__ import annotations
 
-import array
 import base64
-import ctypes
 import hashlib
 import html
 import json
-from functools import lru_cache
-import queue
 import mimetypes
-import zipfile
 import os
 import select
-import platform
 import re
 import signal
-import shlex
 import shutil
-import socket
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from config_store import ConfigStore, deep_merge, migrate_config
@@ -56,7 +44,7 @@ from aif.desktop.selection import read_focused_text
 from aif.platform.linux import LinuxWaylandPlatform, graphical_env as _graphical_env
 from aif.platform_tools import emit_tool_output, stream_sink_active
 from aif.agents import AgentPluginLoader
-from aif.cognitive.base import ModelRequest, ProviderError
+from aif.cognitive.base import ModelRequest
 from aif.contracts import ApprovalView
 from aif.control_memory import ControlMemory
 from aif.control_flow import ControlSessionStore, start_session
@@ -72,7 +60,6 @@ from aif.cognitive.factory import build_provider, provider_kind
 from aif.execution import ExecutionCore
 from aif.interaction import InteractionRuntime
 from aif.memory_tiers import TieredMemory
-from aif.memory_hub import MemoryHub
 from aif.memory_sync import MemorySync
 from aif.memory_vectors import SemanticEmbedding
 from aif.observability import PERSISTENCE
@@ -90,7 +77,10 @@ from aif.sandbox import SandboxError, SandboxManager, SandboxUnavailable
 from aif.tool_catalog import (
     ToolCatalogServices, tool_specs as _tool_catalog_specs,
 )
-from aif.terminal import bootstrap as _bootstrap
+from aif.terminal import surfaces_composition as surfaces
+from aif.terminal.planning_composition import (
+    PlanningSnapshotPorts, android_snapshot, build_plan_verifier, linux_snapshot,
+)
 from aif.terminal.surfaces_composition import SurfaceServices
 from aif.terminal.aif_routes import AifRouteDependencies, register_aif_routes
 from aif.terminal.execution_routes import (
@@ -116,7 +106,7 @@ from aif.terminal.http_handler import (
     HttpHandlerDependencies, make_http_handler,
 )
 from aif.terminal.execution_composition import (
-    run_device_surface, turn_payload as _turn_payload,
+    build_execution_core, run_device_surface, turn_payload as _turn_payload,
 )
 from aif.terminal.voice_runtime import VoiceRuntime
 from aif.terminal.voice_feedback import VoiceFeedbackStore
@@ -124,13 +114,17 @@ from aif.terminal.mcp_runtime import McpRuntime
 from aif.terminal.linux_grounding import LinuxGrounding
 from aif.terminal.vision_detector import VisionControlDetector
 from aif.terminal.vision_grounding import VisionGrounding
-from aif.terminal.http_router import HttpRouter, StreamResponse, json_response
+from aif.terminal.http_router import HttpRouter, json_response
 from aif.terminal.stream_routes import (
     StreamRouteDependencies, register_stream_routes,
 )
 from aif.terminal.structured_log import EventLogger
 from aif.terminal.surface_routes import (
     SurfaceRouteDependencies, register_surface_routes,
+)
+from aif.terminal.documents import (
+    CLOUD_DOCUMENT_SUFFIXES, DOCUMENT_SUFFIXES, document_output_path,
+    extract_document_text, pandoc_document, render_pdf,
 )
 from aif.terminal.document_routes import (
     DocumentRouteDependencies, register_document_routes,
@@ -159,34 +153,17 @@ from aif.terminal.transfer_routes import (
 from aif.terminal.voice_routes import VoiceRouteDependencies, register_voice_routes
 from aif.terminal.http_security import is_trusted_origin
 from aif.terminal.system_routes import SystemRouteDependencies, register_system_routes
-from aif.proactive import (
-    ActionDecision, CompositeObserver, Observation, ProactiveLoop, TriageEngine,
-)
 from aif.terminal import Application
-from aif.protocol import Modality, Task, TaskStatus, TerminalKind, to_jsonable
+from aif.protocol import Modality, TerminalKind
 from aif.runtime import AIFRuntime
-from aif.surfaces import (ClipboardAnalyzer, CommandResult, DocumentAnnotator,
-                          DocumentCommandService, FileAnalysisService, GuideService,
-                          ImageAnalysisService, IntentSuggestionService, ImageEditService,
-                          LiveCaptionService, NaturalLanguageSearch,
-                          OfficeCollaborationService, ScreenCapture, TextAnalysisService,
-                          TranslationService, TransferManager, WritingService, parse_blocks,
-                          suggest_actions)
+from aif.surfaces import parse_blocks, suggest_actions
 from aif.surfaces.accessibility import available as a11y_available, observe as a11y_observe
-from aif.surfaces.action_grammar import parse_intent
-from aif.surfaces.action_loop import Step, run as run_action_loop
 from aif.surfaces.activity import ActivityRecorder
+from aif.surfaces.files import clean_ocr_text
 from aif.surfaces.apps import describe_app, resolve_app
-from aif.surfaces.companion import CompanionRuntime
 from aif.surfaces.knowledge import UserKnowledgeBase
-from aif.surfaces.action_vocabulary import ACTIONS
-from aif.surfaces.event_bridge import to_input_event
-from aif.surfaces.app_perception import perceive_app
-from aif.surfaces.grounding import build_grounding
 from aif.surfaces.guide_exec import (key_shortcut, locate_a11y, locate_block,
                                      type_text)
-from aif.surfaces.plan_builder import build_plan
-from aif.surfaces.recommendation import RecommendationEngine
 from aif.surfaces.state_ledger import VerifiedStateLedger
 
 APP = "clavis-agent"
@@ -243,7 +220,7 @@ def _activity_media() -> dict:
                 return {"title": parts[0].strip(), "artist": parts[1].strip(),
                         "status": parts[2].strip().lower()}
     try:
-        state = _android_media_state(load_config())
+        state = _android_ops._android_media_state(android_operator_services(), load_config())
         if state.get("playing") and state.get("title"):
             description = str(state.get("description") or "")
             parts = [part.strip() for part in description.split(",") if part.strip()]
@@ -253,6 +230,7 @@ def _activity_media() -> dict:
     except Exception:
         pass
     return {}
+
 
 def _activity_web() -> list[dict]:
     """Read recent browser history from local SQLite copies (metadata only)."""
@@ -321,12 +299,8 @@ def _build_knowledge() -> UserKnowledgeBase:
     return UserKnowledgeBase(STATE_DIR / "aif.sqlite3")
 
 
-_PERCEPTION_CACHE: dict = {}
-_PERCEPTION_LOCK = threading.RLock()
 _OCR_CACHE: dict = {}
 _OCR_LOCK = threading.RLock()
-_GROUNDING_CACHE: dict = {}
-_GROUNDING_LOCK = threading.RLock()
 
 
 def _screen_ocr_text() -> str:
@@ -349,7 +323,7 @@ def _screen_ocr_text() -> str:
         raw, _ = _deepseek_ocr(config, Path(str(capture["path"])), "text_recognition")
         blocks = parse_blocks(raw)
         text = "\n".join(str(block.get("text") or "") for block in blocks)[:800] \
-            or _clean_ocr_text(raw)[:800]
+            or clean_ocr_text(raw)[:800]
     except Exception:
         text = ""
     with _OCR_LOCK:
@@ -359,9 +333,6 @@ def _screen_ocr_text() -> str:
 
 def _build_verified_ledger() -> VerifiedStateLedger:
     return VerifiedStateLedger(STATE_DIR / "verified_state.sqlite3")
-
-
-_ANDROID_ACTIVITY_LOCK = threading.RLock()
 
 
 _MPRIS_CACHE: dict = {}
@@ -486,18 +457,18 @@ class _TerminalPerception:
         return _screen_ocr_text()
 
     def android_foreground(self) -> dict:
-        return _android_foreground()
+        return _android_ops._android_foreground(android_operator_services())
 
     def android_nodes(self) -> list[dict]:
         try:
-            nodes, _error = _android_ui_nodes(load_config())
-            return [item for item in nodes or [] if isinstance(item, dict)]
+            tree, _ = _android_ops._android_ui_nodes(android_operator_services(), load_config())
+            return [node for node in (tree or {}).get("nodes", []) if isinstance(node, dict)]
         except Exception:
             return []
 
     def android_media(self) -> dict:
         try:
-            value = _android_media_state(load_config())
+            value = _android_ops._android_media_state(android_operator_services(), load_config())
             return value if isinstance(value, dict) else {}
         except Exception:
             return {}
@@ -551,17 +522,14 @@ def _build_interaction_runtime() -> InteractionRuntime:
     return application().runtime
 
 
-_SITUATION_CACHE: dict = {}
-
-
-def environment_context(config: dict) -> str:
-    apps = installed_apps()
+def _environment_prompt(*, apps: list[dict], windows: list[dict], focused: dict,
+                        audio: dict, android: dict) -> str:
+    """Format the same observations consumed by structured intent resolution."""
     lines = ["当前桌面环境：" + (os.environ.get("XDG_CURRENT_DESKTOP") or "unknown")
              + "；会话：" + (os.environ.get("XDG_SESSION_TYPE") or "wayland")]
     if apps:
         app_list = ", ".join(f"{app['name']} [{app['id']}]" for app in apps[:80])
         lines.append("已安装应用（可通过 list_installed_apps 搜索，通过 open_app 启动）：" + app_list)
-    focused = _focused_window_info(config)
     identity = resolve_app(focused, apps)
     if identity.app_id or identity.title:
         lines.append("当前应用识别：" + describe_app(identity)
@@ -573,26 +541,18 @@ def environment_context(config: dict) -> str:
                          + "；回答“你在干什么/当前在做什么”必须引用这个标题里的具体任务或内容。")
         # Building a chat prompt must stay bounded and side-effect free.  Deep
         # perception remains available through the explicit app endpoint.
-        perception = application().perception_for_window(focused, fast=True)
+        perception = application().perception_for_window(focused, identity=identity, fast=True)
         if perception.functions:
             lines.append("当前应用真实功能（来自界面观测）：" + "、".join(perception.functions)
                          + f"（来源：{perception.source}，置信度 {perception.confidence:.2f}）"
                          + "请只围绕这些真实功能给用户提示，不要套用“总结页面”等通用话术。")
-    windows_result = _niri_json(["windows"], config)
-    if windows_result.get("ok"):
-        try:
-            windows = json.loads(windows_result.get("output") or "[]")
-            current = [f"{w.get('id')}:{w.get('title', '')} ({w.get('app_id', '')})"
-                       for w in windows if isinstance(w, dict)]
-            if current:
-                lines.append("当前 Niri 窗口：" + " | ".join(current[:12]))
-        except ValueError:
-            pass
-    audio = _audio_devices()
+    if windows:
+        current = [f"{w.get('id')}:{w.get('title', '')} ({w.get('app_id', '')})"
+                   for w in windows[:12]]
+        lines.append("当前 Niri 窗口：" + " | ".join(current))
     if audio["sinks"]:
         lines.append("音频输出设备：" + "; ".join(
             f"{item['description'] or item['name']} [{item['name']}]" for item in audio["sinks"]))
-    android = _android_environment(config)
     if android.get("connected"):
         app_text = ", ".join(f"{item['name']} [{item['package']}]" for item in android.get("apps", []))
         lines.append("Android/Droidloom 已连接：" + app_text)
@@ -607,8 +567,8 @@ def environment_context(config: dict) -> str:
         if act.get("events"):
             cats = ", ".join(f"{key}:{value // 60}分钟" for key, value in
                              list((act.get("categories") or {}).items())[:4])
-            apps = ", ".join(item["name"] for item in (act.get("apps") or [])[:5])
-            lines.append("最近 24 小时用户活动：" + (cats or "无分类") + "；常用：" + apps)
+            frequent = ", ".join(item["name"] for item in (act.get("apps") or [])[:5])
+            lines.append("最近 24 小时用户活动：" + (cats or "无分类") + "；常用：" + frequent)
     except Exception:
         pass
     try:
@@ -681,8 +641,8 @@ def _adb(config: dict, args: list[str]) -> dict:
     return _run_command(["adb", "-s", serial] + args, config)
 
 
-@lru_cache(maxsize=1)
-def android_operator_services() -> AndroidOperatorServices:
+def _build_android_operator() -> AndroidOperatorServices:
+    mcp = mcp_runtime()
     return AndroidOperatorServices(
         execute_tool=_execute_tool,
         load_config=load_config,
@@ -690,10 +650,10 @@ def android_operator_services() -> AndroidOperatorServices:
         android_serial=android_serial,
         android_apps=android_apps,
         find_installed_app=find_installed_app,
-        mcp_call_tool=_mcp_call_tool,
-        mcp_refresh=_mcp_refresh,
-        mcp_servers_config=_mcp_servers_config,
-        mcp_full_name=lambda server, tool: mcp_runtime().full_name(server, tool),
+        mcp_call_tool=mcp.call_tool,
+        mcp_refresh=mcp.refresh,
+        mcp_servers_config=mcp.servers,
+        mcp_full_name=mcp.full_name,
         desktop_app_for=_desktop_app_for,
         desktop_click=_desktop_click,
         desktop_focus_is_app=_desktop_focus_is_app,
@@ -705,14 +665,14 @@ def android_operator_services() -> AndroidOperatorServices:
         desktop_window_for=_desktop_window_for,
         niri_action=_niri_action,
         send_key=_send_key,
-        clean_ocr_text=_clean_ocr_text,
+        clean_ocr_text=clean_ocr_text,
         deepseek_ocr=_deepseek_ocr,
         deepseek_ready=_deepseek_ready,
         prepare_ocr_image=_prepare_ocr_image,
         vision_detect=_android_vision_detect,
         control_memory=ControlMemory(STATE_DIR / "aif.sqlite3"),
         control_planner=LlmControlPlanner(provider_getter=_deepseek_provider),
-        control_sessions=ControlSessionStore(STATE_DIR / "aif.sqlite3"),
+        control_sessions=_control_sessions(),
         calibrator=ConfidenceCalibrator(path=STATE_DIR / "aif.sqlite3"),
         preferences=PreferenceStore(STATE_DIR / "aif.sqlite3"),
         icon_templates=IconTemplateStore(STATE_DIR / "icon-templates"),
@@ -727,176 +687,16 @@ def android_operator_services() -> AndroidOperatorServices:
     )
 
 
-def _android_foreground(*args, **kwargs):
-    return _android_ops._android_foreground(android_operator_services(), *args, **kwargs)
+def _mobile_device(config: dict) -> str:
+    return _android_ops._mobile_device(android_operator_services(), config)
 
 
-def _android_ui_nodes(*args, **kwargs):
-    return _android_ops._android_ui_nodes(android_operator_services(), *args, **kwargs)
+def _mobile_mcp_call(tool: str, arguments: dict) -> dict:
+    return _android_ops._mobile_mcp_call(android_operator_services(), tool, arguments)
 
 
-def _android_tap_node(*args, **kwargs):
-    return _android_ops._android_tap_node(android_operator_services(), *args, **kwargs)
-
-
-def _android_find_node(*args, **kwargs):
-    return _android_ops._android_find_node(android_operator_services(), *args, **kwargs)
-
-
-def _android_environment(*args, **kwargs):
-    return _android_ops._android_environment(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_mcp_tool(*args, **kwargs):
-    return _android_ops._mobile_mcp_tool(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_mcp_call(*args, **kwargs):
-    return _android_ops._mobile_mcp_call(android_operator_services(), *args, **kwargs)
-
-
-def _android_ocr_nodes(*args, **kwargs):
-    return _android_ops._android_ocr_nodes(android_operator_services(), *args, **kwargs)
-
-
-def _android_locate_label(*args, **kwargs):
-    return _android_ops._android_locate_label(android_operator_services(), *args, **kwargs)
-
-
-def _android_semantic(*args, **kwargs):
-    return _android_ops._android_semantic(android_operator_services(), *args, **kwargs)
-
-
-def _android_package_for(*args, **kwargs):
-    return _android_ops._android_package_for(android_operator_services(), *args, **kwargs)
-
-
-def _android_search_entry(*args, **kwargs):
-    return _android_ops._android_search_entry(android_operator_services(), *args, **kwargs)
-
-
-def _android_find_play_control(*args, **kwargs):
-    return _android_ops._android_find_play_control(android_operator_services(), *args, **kwargs)
-
-
-def _android_search_flow(*args, **kwargs):
-    return _android_ops._android_search_flow(android_operator_services(), *args, **kwargs)
-
-
-def _android_pick_result(*args, **kwargs):
-    return _android_ops._android_pick_result(android_operator_services(), *args, **kwargs)
-
-
-def _android_foreground_has(*args, **kwargs):
-    return _android_ops._android_foreground_has(android_operator_services(), *args, **kwargs)
-
-
-def _android_media_state(*args, **kwargs):
-    return _android_ops._android_media_state(android_operator_services(), *args, **kwargs)
-
-
-def _android_tap_at(*args, **kwargs):
-    return _android_ops._android_tap_at(android_operator_services(), *args, **kwargs)
-
-
-def _android_dismiss_overlay(*args, **kwargs):
-    return _android_ops._android_dismiss_overlay(android_operator_services(), *args, **kwargs)
-
-
-def _android_direct_target(*args, **kwargs):
-    return _android_ops._android_direct_target(android_operator_services(), *args, **kwargs)
-
-
-def _android_actionable(*args, **kwargs):
-    return _android_ops._android_actionable(android_operator_services(), *args, **kwargs)
-
-
-def _android_goal_verified(*args, **kwargs):
-    return _android_ops._android_goal_verified(android_operator_services(), *args, **kwargs)
-
-
-def _android_install_succeeded(*args, **kwargs):
-    return _android_ops._android_install_succeeded(android_operator_services(), *args, **kwargs)
-
-
-def _android_app_task(*args, **kwargs):
-    return _android_ops._android_app_task(android_operator_services(), *args, **kwargs)
-
-
-def _desktop_app_task(*args, **kwargs):
-    return _android_ops._desktop_app_task(android_operator_services(), *args, **kwargs)
-
-
-def _app_task(*args, **kwargs):
-    return _android_ops._app_task(android_operator_services(), *args, **kwargs)
-
-
-def _android_screenshot(*args, **kwargs):
-    return _android_ops._android_screenshot(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_device(*args, **kwargs):
-    return _android_ops._mobile_device(android_operator_services(), *args, **kwargs)
-
-
-def _node_label(*args, **kwargs):
-    return _android_ops._node_label(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_screen_size(*args, **kwargs):
-    return _android_ops._mobile_screen_size(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_observe(*args, **kwargs):
-    return _android_ops._mobile_observe(android_operator_services(), *args, **kwargs)
-
-
-def _vision_plan(*args, **kwargs):
-    return _android_ops._vision_plan(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_semantic_plan(*args, **kwargs):
-    return _android_ops._mobile_semantic_plan(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_find_node(*args, **kwargs):
-    return _android_ops._mobile_find_node(android_operator_services(), *args, **kwargs)
-
-
-def _mobile_execute_step(*args, **kwargs):
-    return _android_ops._mobile_execute_step(android_operator_services(), *args, **kwargs)
-
-
-def _goal_query(*args, **kwargs):
-    return _android_ops._goal_query(android_operator_services(), *args, **kwargs)
-
-
-def _goal_target(*args, **kwargs):
-    return _android_ops._goal_target(android_operator_services(), *args, **kwargs)
-
-
-def _observation_contains(*args, **kwargs):
-    return _android_ops._observation_contains(android_operator_services(), *args, **kwargs)
-
-
-def _goal_wants_result(*args, **kwargs):
-    return _android_ops._goal_wants_result(android_operator_services(), *args, **kwargs)
-
-
-def _media_matches_goal(*args, **kwargs):
-    return _android_ops._media_matches_goal(android_operator_services(), *args, **kwargs)
-
-
-def _vision_reachable(*args, **kwargs):
-    return _android_ops._vision_reachable(android_operator_services(), *args, **kwargs)
-
-
-def _simple_open_goal(*args, **kwargs):
-    return _android_ops._simple_open_goal(android_operator_services(), *args, **kwargs)
-
-
-def _node_click_point(*args, **kwargs):
-    return _android_ops._node_click_point(android_operator_services(), *args, **kwargs)
+def _android_package_for(goal: str) -> str:
+    return _android_ops._android_package_for(android_operator_services(), goal)
 
 
 def _desktop_app_for(goal: str) -> dict | None:
@@ -917,7 +717,7 @@ def _desktop_goal_verified(config: dict, app: dict | None, goal: str,
     window = observation.get("window") or {}
     if app and not matches(window, app):
         return False
-    query = _goal_query(goal)
+    query = _android_ops._goal_query(goal)
     title = urllib.parse.unquote(str(window.get("title") or ""))
     return bool(query and query.casefold() in title.casefold())
 
@@ -949,7 +749,7 @@ def _desktop_observe(config: dict) -> dict:
                 blocks = parse_blocks(raw)
                 text = "\n".join(str(block.get("text") or "") for block in blocks).strip()
                 if not text:
-                    text = _clean_ocr_text(raw)
+                    text = clean_ocr_text(raw)
             except Exception:
                 text = ""
     a11y = {}
@@ -1163,57 +963,17 @@ def _deepseek_upload_file(config: dict, path: Path, purpose: str) -> str:
     return file_id
 
 
-_VOICE_RUNTIME: VoiceRuntime | None = None
-_VOICE_RUNTIME_LOCK = threading.Lock()
-
-
-def voice_runtime() -> VoiceRuntime:
-    global _VOICE_RUNTIME
-    with _VOICE_RUNTIME_LOCK:
-        if _VOICE_RUNTIME is None:
-            _VOICE_RUNTIME = VoiceRuntime(
-                state_dir=STATE_DIR,
-                load_config=load_config,
-                deepseek_ready=_deepseek_ready,
-                deepseek_provider=_deepseek_provider,
-                graphical_env=_graphical_env,
-                wake_event=lambda text: execution_core().run(
-                    "event", "interaction", {"kind": "wake", "text": text}),
-                feedback=VoiceFeedbackStore(STATE_DIR / "aif.sqlite3"),
-            )
-        return _VOICE_RUNTIME
-
-
-def _voice_config(config: dict) -> dict:
-    return voice_runtime().voice_config(config)
-
-
-def _voice_capabilities() -> dict:
-    return voice_runtime().voice_capabilities()
-
-
-def _voice_listen(config: dict) -> dict:
-    return voice_runtime().listen(config)
-
-
-def _tts_speak(config: dict, text: str) -> dict:
-    return voice_runtime().tts_speak(config, text)
-
-
-def _wake_start(config: dict) -> dict:
-    return voice_runtime().wake_start(config)
-
-
-def _wake_stop() -> dict:
-    return voice_runtime().wake_stop()
-
-
-def _wake_ack() -> dict:
-    return voice_runtime().wake_ack()
-
-
-def _voice_stop() -> dict:
-    return voice_runtime().stop_voice()
+def _build_voice_runtime() -> VoiceRuntime:
+    return VoiceRuntime(
+        state_dir=STATE_DIR,
+        load_config=load_config,
+        deepseek_ready=_deepseek_ready,
+        deepseek_provider=_deepseek_provider,
+        graphical_env=_graphical_env,
+        wake_event=lambda text: execution_core().run(
+            "event", "interaction", {"kind": "wake", "text": text}),
+        feedback=VoiceFeedbackStore(STATE_DIR / "aif.sqlite3"),
+    )
 
 
 def session_path(session_id: str) -> Path:
@@ -1262,15 +1022,6 @@ def save_history(session_id: str, messages: list[dict]) -> None:
     path.write_text(json.dumps(messages[-MAX_HISTORY:], ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
     os.chmod(path, 0o600)
-
-
-def endpoint(base_url: str, style: str) -> str:
-    base = (base_url or "").rstrip("/")
-    if not base:
-        raise ValueError("请先在设置中填写 Base URL")
-    if style == "responses":
-        return base if base.endswith("/responses") else base + "/responses"
-    return base if base.endswith("/chat/completions") else base + "/chat/completions"
 
 
 def _computer_config(config: dict) -> dict:
@@ -1378,16 +1129,6 @@ def _niri_action(command: list[str], config: dict) -> dict:
     return _run_command(["niri", "msg", "action"] + command, config)
 
 
-def _clean_ocr_text(text: str) -> str:
-    value = str(text or "")
-    value = re.sub(r"<[｜|]ref[｜|]>.*?<[｜|]/ref[｜|]>", " ", value, flags=re.S)
-    value = re.sub(r"<[｜|]box[｜|]>.*?<[｜|]/box[｜|]>", " ", value, flags=re.S)
-    value = re.sub(r"<[｜|][^｜|]*[｜|]>|\[\[[^\]]*\]\]", " ", value)
-    value = re.sub(r"[ \t]+", " ", value)
-    value = re.sub(r"\n\s*\n+", "\n\n", value)
-    return value.strip()
-
-
 def _send_key(config: dict, key: str, modifiers: tuple[str, ...] = ()) -> dict:
     cc = _computer_config(config)
     if not cc.get("enabled", True) or not cc.get("allow_input", True):
@@ -1412,16 +1153,17 @@ def _read_focused_app_text(config: dict, window_id: int | None = None,
         window_id=window_id, max_chars=max_chars)
 
 
-def _tool_catalog_services() -> ToolCatalogServices:
+def _build_tool_catalog() -> ToolCatalogServices:
     """Explicit dependencies for the model-facing tool catalog."""
+    mcp = mcp_runtime()
     return ToolCatalogServices(
         computer_config=_computer_config,
         section_enabled=_section_enabled,
         deepseek_ready=_deepseek_ready,
         discover_skills=_discover_skills,
-        mcp_all_tools=_mcp_all_tools,
-        mcp_config=_mcp_config,
-        mcp_summary=_mcp_summary,
+        mcp_all_tools=mcp.all_tools,
+        mcp_config=mcp.config,
+        mcp_summary=mcp.summary,
         mcp_allowed=lambda name, cfg: ExtensionPolicy(lambda: cfg).allows(name),
         session_attachments=lambda sid: _SESSION_ATTACHMENTS.get(str(sid or ""), set()),
     )
@@ -1429,166 +1171,6 @@ def _tool_catalog_services() -> ToolCatalogServices:
 
 def _tool_specs(config: dict, session_id: str = "") -> list[dict]:
     return _tool_port_specs(_TOOL_PORT, config, session_id)
-
-
-def _document_output_path(raw: str, fmt: str) -> Path:
-    name = str(raw or "").strip()
-    if not name:
-        name = "clavis-" + time.strftime("%Y%m%d-%H%M%S") + "." + fmt
-    path = Path(name).expanduser()
-    if not path.is_absolute():
-        path = Path.home() / "Documents" / path
-    if path.suffix.lower() != "." + fmt:
-        path = path.with_suffix("." + fmt)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path.resolve()
-
-
-def _pandoc_document(fmt: str, out_path: Path, title: str, content: str, timeout: int) -> str | None:
-    pandoc = PANDOC_BIN if PANDOC_BIN.exists() else Path(shutil.which("pandoc") or "")
-    if not str(pandoc) or not pandoc.is_file():
-        return "pandoc 未安装，无法生成 Word/PPT 文档"
-    text = content
-    if title and not re.match(r"^#\s", text.lstrip()):
-        text = f"# {title}\n\n{text}"
-    if fmt == "pptx" and not re.search(r"^#\s", text, re.M):
-        text = "# 演示文稿\n\n" + text
-    handle_fd, md_path = tempfile.mkstemp(suffix=".md", prefix="clavis-doc-")
-    try:
-        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        env = os.environ.copy()
-        extra = os.pathsep.join(PANDOC_LIB_DIRS)
-        env["LD_LIBRARY_PATH"] = (extra + os.pathsep + env["LD_LIBRARY_PATH"]
-                                  if env.get("LD_LIBRARY_PATH") else extra)
-        args = [str(pandoc), md_path, "-t", ("html5" if fmt == "html" else fmt)]
-        if fmt == "html":
-            args.append("--standalone")
-            if title:
-                args.append("--metadata")
-                args.append("title=" + title)
-        args.append("-o")
-        args.append(str(out_path))
-        completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or f"退出码 {completed.returncode}")[:500]
-            return f"pandoc 转换失败：{detail}"
-    except subprocess.TimeoutExpired:
-        return f"pandoc 转换超时（{timeout} 秒）"
-    except Exception as error:
-        return str(error)
-    finally:
-        try:
-            os.unlink(md_path)
-        except OSError:
-            pass
-    return None
-
-
-def _render_pdf(out_path: Path, title: str, content: str) -> str | None:
-    try:
-        if str(REPORTLAB_VENDOR_DIR) not in sys.path:
-            sys.path.insert(0, str(REPORTLAB_VENDOR_DIR))
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.styles import ParagraphStyle
-        from reportlab.lib.units import mm
-        from reportlab.pdfbase import pdfmetrics
-        from reportlab.pdfbase.ttfonts import TTFont
-        from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer
-    except Exception as error:
-        return f"PDF 渲染库不可用：{error}"
-    font_name = "Helvetica"
-    for font_path, name in PDF_FONT_CANDIDATES:
-        try:
-            if font_path.endswith(".ttc"):
-                pdfmetrics.registerFont(TTFont(name, font_path, subfontIndex=0))
-            else:
-                pdfmetrics.registerFont(TTFont(name, font_path))
-            font_name = name
-            break
-        except Exception:
-            continue
-
-    def inline(text: str) -> str:
-        text = html.escape(text, quote=False)
-        text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-        text = re.sub(r"(?<!\*)\*([^*\s][^*]*)\*(?!\*)", r"<i>\1</i>", text)
-        return text
-
-    body = ParagraphStyle("body", fontName=font_name, fontSize=11.5, leading=18, spaceAfter=6)
-    headings = [ParagraphStyle(f"h{level}", parent=body, fontSize=size, leading=size + 7,
-                               spaceBefore=10, spaceAfter=6)
-                for level, size in ((1, 20), (2, 16), (3, 13.5), (4, 12))]
-    quote_style = ParagraphStyle("quote", parent=body, leftIndent=14,
-                                 textColor=colors.HexColor("#555555"))
-    bullet_style = ParagraphStyle("bullet", parent=body, leftIndent=16, bulletIndent=4,
-                                  bulletFontName=font_name)
-
-    text = content
-    if title and not re.match(r"^#\s", text.lstrip()):
-        text = f"# {title}\n\n{text}"
-    lines = text.replace("\r\n", "\n").split("\n")
-    flowables: list = []
-    paragraph: list[str] = []
-    number = 0
-
-    def flush():
-        nonlocal paragraph, number
-        if paragraph:
-            flowables.append(Paragraph(inline(" ".join(paragraph)), body))
-            paragraph = []
-        number = 0
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            flush()
-            continue
-        match = re.match(r"^(#{1,4})\s+(.*)$", stripped)
-        if match:
-            flush()
-            flowables.append(Paragraph(inline(match.group(2)), headings[len(match.group(1)) - 1]))
-            continue
-        if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
-            flush()
-            flowables.append(Spacer(1, 4))
-            flowables.append(HRFlowable(width="100%", thickness=0.7,
-                                        color=colors.HexColor("#999999")))
-            flowables.append(Spacer(1, 6))
-            continue
-        match = re.match(r"^[-*+]\s+(.*)$", stripped)
-        if match:
-            flush()
-            flowables.append(Paragraph(inline(match.group(1)), bullet_style, bulletText="•"))
-            continue
-        match = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
-        if match:
-            flush()
-            try:
-                number = int(match.group(1))
-            except ValueError:
-                number += 1
-            flowables.append(Paragraph(inline(match.group(2)), bullet_style,
-                                       bulletText=f"{number}."))
-            continue
-        match = re.match(r"^>\s?(.*)$", stripped)
-        if match:
-            flush()
-            flowables.append(Paragraph(inline(match.group(1)), quote_style))
-            continue
-        paragraph.append(stripped)
-    flush()
-
-    try:
-        document = SimpleDocTemplate(str(out_path), pagesize=A4,
-                                     leftMargin=20 * mm, rightMargin=20 * mm,
-                                     topMargin=18 * mm, bottomMargin=18 * mm,
-                                     title=title or out_path.stem, author="Clavis Agent")
-        document.build(flowables)
-    except Exception as error:
-        return f"PDF 生成失败：{error}"
-    return None
 
 
 def _spawn_open(config: dict, path: str) -> dict:
@@ -1612,14 +1194,14 @@ def _create_document(arguments: dict, config: dict) -> dict:
         return _tool_error("缺少文档内容")
     title = str(arguments.get("title") or "").strip()
     try:
-        out_path = _document_output_path(str(arguments.get("filename") or ""), fmt)
+        out_path = document_output_path(str(arguments.get("filename") or ""), fmt)
     except OSError as error:
         return _tool_error(str(error))
     timeout = max(10, min(120, int(_computer_config(config).get("timeout") or 20)))
     if fmt == "pdf":
-        error = _render_pdf(out_path, title, content)
+        error = render_pdf(out_path, title, content)
     else:
-        error = _pandoc_document(fmt, out_path, title, content, timeout)
+        error = pandoc_document(fmt, out_path, title, content, timeout)
     if error:
         return _tool_error(error)
     opened = False
@@ -1681,7 +1263,7 @@ def _artifact_entry(path_str: str) -> dict | None:
         if preview:
             entry["preview"] = preview
     elif entry["kind"] == "document":
-        excerpt = _extract_document_text(path, 600)
+        excerpt = extract_document_text(path, 600)
         if excerpt and excerpt.strip():
             entry["excerpt"] = " ".join(excerpt.split())[:600]
     elif entry["kind"] == "webpage":
@@ -1859,54 +1441,10 @@ SKILLS_DIR = Path(os.environ.get(
     "CLAVIS_AGENT_SKILLS", str(Path.home() / ".local/share/clavis-agent/skills")))
 
 
-_MCP_RUNTIME: McpRuntime | None = None
-_MCP_RUNTIME_LOCK = threading.Lock()
-
-
-def mcp_runtime() -> McpRuntime:
-    global _MCP_RUNTIME
-    with _MCP_RUNTIME_LOCK:
-        if _MCP_RUNTIME is None:
-            _MCP_RUNTIME = McpRuntime(
-                STATE_DIR, tool_error=_tool_error, web_ua=WEB_UA,
-                sandbox=SandboxManager(config_provider=load_config))
-        return _MCP_RUNTIME
-
-
-def _mcp_config(config: dict) -> dict:
-    return mcp_runtime().config(config)
-
-
-def _mcp_servers_config(config: dict) -> dict:
-    return mcp_runtime().servers(config)
-
-
-def _mcp_shutdown(name: str) -> None:
-    mcp_runtime().shutdown(name)
-
-
-def _mcp_refresh(name: str, config: dict) -> dict:
-    return mcp_runtime().refresh(name, config)
-
-
-def _mcp_all_tools(config: dict, wait: float = 6.0) -> list[dict]:
-    return mcp_runtime().all_tools(config, wait)
-
-
-def _mcp_call_tool(config: dict, full_name: str, arguments: dict) -> dict:
-    return mcp_runtime().call_tool(config, full_name, arguments)
-
-
-def _mcp_tools_payload() -> list[dict]:
-    return mcp_runtime().tools_payload()
-
-
-def _mcp_status(config: dict) -> list[dict]:
-    return mcp_runtime().status(config)
-
-
-def _mcp_summary(config: dict) -> list[dict]:
-    return mcp_runtime().summary(config)
+def _build_mcp_runtime() -> McpRuntime:
+    return McpRuntime(
+        STATE_DIR, tool_error=_tool_error, web_ua=WEB_UA,
+        sandbox=SandboxManager(config_provider=load_config))
 
 
 def _skill_dirs(config: dict) -> list[Path]:
@@ -1981,14 +1519,14 @@ def _apply_mcp_set(name: str, cfg) -> tuple[bool, str]:
     """Add, update or remove (cfg=None) an MCP server and persist the config."""
     with LOCK:
         config = load_config()
-        servers = _mcp_servers_config(config)
+        servers = mcp_runtime().servers(config)
         if cfg is None:
             if name not in servers:
                 return False, "没有这个 MCP 服务器：" + name
             servers.pop(name, None)
             config.setdefault("mcp", {})["servers"] = servers
             save_config(config)
-            _mcp_shutdown(name)
+            mcp_runtime().shutdown(name)
             return True, ""
         current = servers.get(name) if isinstance(servers.get(name), dict) else {}
         merged = deep_merge(current, cfg if isinstance(cfg, dict) else {})
@@ -2000,9 +1538,9 @@ def _apply_mcp_set(name: str, cfg) -> tuple[bool, str]:
         config.setdefault("mcp", {})["servers"] = servers
         save_config(config)
         if merged.get("enabled") is False:
-            _mcp_shutdown(name)
+            mcp_runtime().shutdown(name)
         else:
-            threading.Thread(target=_mcp_refresh, args=(name, load_config()),
+            threading.Thread(target=mcp_runtime().refresh, args=(name, load_config()),
                              daemon=True).start()
     return True, ""
 
@@ -2090,7 +1628,7 @@ def _skill_set_enabled(name: str, enabled: bool) -> tuple[bool, str]:
 def _manage_mcp(arguments: dict) -> dict:
     action = str(arguments.get("action") or "").strip().lower()
     if action == "list":
-        return {"ok": True, "output": {"servers": _mcp_summary(load_config())}}
+        return {"ok": True, "output": {"servers": mcp_runtime().summary(load_config())}}
     if action not in ("add", "update", "remove", "delete", "enable", "disable"):
         return _tool_error("action 必须是 list/add/update/remove/enable/disable")
     name = str(arguments.get("name") or "").strip()
@@ -2116,7 +1654,7 @@ def _manage_mcp(arguments: dict) -> dict:
         ok, error = _apply_mcp_set(name, cfg)
     if not ok:
         return _tool_error(error)
-    return {"ok": True, "output": {"servers": _mcp_summary(load_config())}}
+    return {"ok": True, "output": {"servers": mcp_runtime().summary(load_config())}}
 
 
 def _manage_skill(arguments: dict) -> dict:
@@ -2202,12 +1740,12 @@ def _android_vision_detect(path: str, width: int, height: int) -> list[dict]:
     return detector.detect()
 
 
-def _desktop_vision_grounding():
+def _detect_desktop_controls(target: str) -> list[dict]:
     config = load_config()
     grounding_cfg = (config.get("grounding")
                      if isinstance(config.get("grounding"), dict) else {})
     if grounding_cfg.get("vision") is not True:
-        return None
+        return []
 
     def geometry() -> tuple[int, int]:
         info = _focused_output_geometry(config)
@@ -2226,7 +1764,7 @@ def _desktop_vision_grounding():
                                      capture=capture,
                                      prepare=_prepare_vision_image,
                                      screen_size=geometry)
-    return VisionGrounding(detector.detect)
+    return detector.detect(target)
 
 
 def _desktop_ocr_boxes() -> list[dict]:
@@ -2290,22 +1828,19 @@ def _niri_windows(config: dict) -> list[dict]:
         return []
     try:
         value = json.loads(result.get("output") or "[]")
-        return [item for item in value if isinstance(item, dict)]
+        return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
     except (TypeError, ValueError):
         return []
 
 
-# ToolServices is built on each call. Keep snapshots across observe/act invocations.
-_DESKTOP_RUNTIME = DesktopRuntime.linux()
-
-
-def _tool_services() -> ToolServices:
-    """Explicit dependencies for the extracted platform tool port."""
+def _build_tool_services() -> ToolServices:
+    """Share stable adapters. Read permissions and user settings at call time."""
+    mcp = mcp_runtime()
     return ToolServices(
         error=_tool_error,
         computer_config=_computer_config,
         platform_call=_try_platform,
-        desktop=_DESKTOP_RUNTIME,
+        desktop=_desktop_runtime(),
         niri_json=_niri_json,
         niri_action=_niri_action,
         run_command=_run_command,
@@ -2320,16 +1855,21 @@ def _tool_services() -> ToolServices:
         skill_resources=_skill_resources,
         manage_mcp=_manage_mcp,
         manage_skill=_manage_skill,
-        mcp_config=_mcp_config,
+        mcp_config=mcp.config,
         mcp_allowed=lambda name, cfg: ExtensionPolicy(lambda: cfg).allows(name),
-        mcp_call=_mcp_call_tool,
+        mcp_call=mcp.call_tool,
         parse_arguments=_parse_tool_arguments,
         session_attachments=lambda sid: _SESSION_ATTACHMENTS.get(str(sid or ""), set()),
-        android_ui_nodes=_android_ui_nodes,
-        android_tap_node=_android_tap_node,
-        android_find_node=_android_find_node,
-        android_screenshot=_android_screenshot,
-        android_semantic=_android_semantic,
+        android_ui_nodes=lambda cfg: _android_ops._android_ui_nodes(
+            android_operator_services(), cfg),
+        android_tap_node=lambda cfg, node: _android_ops._android_tap_node(
+            android_operator_services(), cfg, node),
+        android_find_node=lambda nodes, query: _android_ops._android_find_node(
+            android_operator_services(), nodes, query),
+        android_screenshot=lambda cfg: _android_ops._android_screenshot(
+            android_operator_services(), cfg),
+        android_semantic=lambda cfg, goal, **options: _android_ops._android_semantic(
+            android_operator_services(), cfg, goal, **options),
         adb=_adb,
         android_apps=android_apps,
         android_keycodes=ANDROID_KEYCODES,
@@ -2338,7 +1878,8 @@ def _tool_services() -> ToolServices:
         screen_capture=_screen_capture,
         section_enabled=_section_enabled,
         translation_service=_translation_service,
-        app_task=_app_task,
+        app_task=lambda cfg, goal, **options: _android_ops._app_task(
+            android_operator_services(), cfg, goal, **options),
         document_annotator=_document_annotator,
         hide_annotations=_hide_annotations_for_capture,
         publish_annotation=_publish_annotation,
@@ -2348,7 +1889,7 @@ def _tool_services() -> ToolServices:
         attachment_path=_attachment_path,
         deepseek_ocr=_deepseek_ocr,
         deepseek_ready=_deepseek_ready,
-        extract_document_text=_extract_document_text,
+        extract_document_text=extract_document_text,
         state_dir=STATE_DIR,
         cloud_document_suffixes=CLOUD_DOCUMENT_SUFFIXES,
         document_suffixes=DOCUMENT_SUFFIXES,
@@ -2356,29 +1897,9 @@ def _tool_services() -> ToolServices:
             windows=lambda: _niri_windows(load_config()),
             a11y=lambda: a11y_observe(limit=200),
             ocr_boxes=_desktop_ocr_boxes,
-            vision=_desktop_vision_grounding()),
+            vision=VisionGrounding(_detect_desktop_controls)),
         delegate_subagents=lambda goal, specs, **kwargs: aif_runtime().delegate_subagents(goal, specs, **kwargs),
     )
-
-
-_ARTIFACT_STORE: ArtifactStore | None = None
-
-
-def _artifact_store() -> ArtifactStore:
-    global _ARTIFACT_STORE
-    if _ARTIFACT_STORE is None:
-        _ARTIFACT_STORE = ArtifactStore(STATE_DIR / "aif.sqlite3")
-    return _ARTIFACT_STORE
-
-
-_TOOL_PORT = ToolPortDependencies(
-    catalog_specs=_tool_catalog_specs,
-    catalog_services=_tool_catalog_services,
-    computer_config=_computer_config,
-    artifacts=_artifact_store,
-    platform_execute=_execute_platform_tool,
-    tool_services=_tool_services,
-)
 
 
 def _execute_tool(name: str, arguments: dict, config: dict, session_id: str = "") -> dict:
@@ -2402,118 +1923,6 @@ TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml",
 TEXT_MIMES = {"application/json", "application/xml", "application/javascript",
               "application/x-yaml", "application/toml", "application/x-sh", "application/sql"}
 _SESSION_ATTACHMENTS: dict[str, set] = {}
-
-
-PYPDF_VENDOR_DIR = Path(os.environ.get(
-    "CLAVIS_AGENT_PYPDF", str(Path.home() / ".local/share/clavis-agent/vendor/pypdf")))
-REPORTLAB_VENDOR_DIR = Path(os.environ.get(
-    "CLAVIS_AGENT_REPORTLAB", str(Path.home() / ".local/share/clavis-agent/vendor/reportlab")))
-DOCUMENT_SUFFIXES = {".pdf", ".docx", ".pptx", ".xlsx", ".xls"}
-CLOUD_DOCUMENT_SUFFIXES = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xlsx", ".xls"}
-PANDOC_ROOT = Path(os.environ.get(
-    "CLAVIS_PANDOC_ROOT", str(Path.home() / ".local/clavis-voice/pandoc")))
-PANDOC_BIN = Path(os.environ.get(
-    "CLAVIS_PANDOC_BIN", str(PANDOC_ROOT / "usr/bin/pandoc")))
-_PANDOC_ARCH = platform.machine() or "aarch64"
-PANDOC_LIB_DIRS = [str(PANDOC_ROOT / "usr/lib" / f"{_PANDOC_ARCH}-linux-gnu"),
-                   str(PANDOC_ROOT / "lib" / f"{_PANDOC_ARCH}-linux-gnu")]
-PDF_FONT_CANDIDATES = [
-    ("/usr/share/fonts/truetype/winfonts/NotoSansSC-VF.ttf", "NotoSC"),
-    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "NotoCJK"),
-]
-
-
-def _xml_text_nodes(data: bytes, limit: int) -> str:
-    text = data.decode("utf-8", "replace")
-    chunks = re.split(r"</w:p>|</a:p>|<w:br[^>]*/>", text)
-    lines = []
-    total = 0
-    for chunk in chunks:
-        pieces = re.findall(r"<(?:w:t|a:t)[^>]*>([^<]*)</(?:w:t|a:t)>", chunk)
-        if not pieces:
-            continue
-        line = html.unescape("".join(pieces)).strip()
-        if line:
-            lines.append(line)
-            total += len(line)
-            if total >= limit:
-                break
-    if lines:
-        return "\n".join(lines)[:limit]
-    stripped = html.unescape(re.sub(r"<[^>]+>", " ", text))
-    return re.sub(r"[ \t\x0c]+", " ", stripped)[:limit]
-
-
-def _extract_pdf(path: Path, limit: int) -> str | None:
-    if str(PYPDF_VENDOR_DIR) not in sys.path:
-        sys.path.insert(0, str(PYPDF_VENDOR_DIR))
-    try:
-        import pypdf
-        reader = pypdf.PdfReader(str(path))
-        pages = []
-        for index, page in enumerate(reader.pages):
-            text = (page.extract_text() or "").strip()
-            if text:
-                pages.append(text)
-            if sum(len(item) for item in pages) >= limit:
-                break
-        return "\n\n".join(pages)[:limit] if pages else None
-    except Exception:
-        return None
-
-
-def _extract_xls(path: Path, limit: int) -> str | None:
-    """Legacy .xls workbook extraction (xlrd is bundled in the local venv)."""
-    try:
-        import xlrd
-        book = xlrd.open_workbook(str(path), on_demand=True)
-        parts = []
-        for sheet in book.sheets():
-            rows = []
-            for row_index in range(sheet.nrows):
-                values = []
-                for cell in sheet.row(row_index):
-                    value = cell.value
-                    if isinstance(value, float) and value.is_integer():
-                        value = int(value)
-                    text = str(value).strip()
-                    if text:
-                        values.append(text)
-                if values:
-                    rows.append("\t".join(values))
-            if rows:
-                parts.append(f"[Sheet: {sheet.name}]\n" + "\n".join(rows))
-            if sum(len(part) for part in parts) >= limit:
-                break
-        return "\n\n".join(parts)[:limit] or None
-    except Exception:
-        return None
-
-
-def _extract_document_text(path: Path, limit: int) -> str | None:
-    suffix = path.suffix.lower()
-    if suffix == ".xls":
-        return _extract_xls(path, limit)
-    try:
-        if suffix == ".pdf":
-            return _extract_pdf(path, limit)
-        with zipfile.ZipFile(path) as archive:
-            if suffix == ".docx":
-                return _xml_text_nodes(archive.read("word/document.xml"), limit) or None
-            if suffix == ".pptx":
-                slides = sorted(name for name in archive.namelist()
-                                if re.fullmatch(r"ppt/slides/slide\d+\.xml", name))
-                parts = []
-                for index, slide in enumerate(slides, 1):
-                    text = _xml_text_nodes(archive.read(slide), limit // max(1, len(slides)))
-                    if text.strip():
-                        parts.append(f"[Slide {index}] {text.strip()}")
-                return "\n".join(parts)[:limit] if parts else None
-            if suffix == ".xlsx":
-                return _xml_text_nodes(archive.read("xl/sharedStrings.xml"), limit) or None
-    except Exception:
-        return None
-    return None
 
 
 def _attachment_path(raw: str) -> Path:
@@ -2547,7 +1956,7 @@ def _parse_document(config: dict, path: Path) -> dict:
         except Exception:
             if mode == "deepseek":
                 raise
-    extracted = _extract_document_text(path, INLINE_TEXT_LIMIT)
+    extracted = extract_document_text(path, INLINE_TEXT_LIMIT)
     if extracted and extracted.strip():
         return {"text": extracted, "source": "local"}
     # No text layer: this is usually a scanned document, so fall back to OCR.
@@ -2600,7 +2009,7 @@ def _prepare_attachments(raw_attachments, config: dict | None = None, *,
             entry["mime"] = IMAGE_SUFFIXES[suffix]
             entry["data_uri"] = ("data:" + IMAGE_SUFFIXES[suffix] + ";base64,"
                                  + base64.b64encode(path.read_bytes()).decode("ascii"))
-        elif suffix in DOCUMENT_SUFFIXES or suffix in CLOUD_DOCUMENT_SUFFIXES:
+        elif suffix in CLOUD_DOCUMENT_SUFFIXES:
             parsed = _parse_document(config or {}, path) if config else {}
             if parsed.get("file_id"):
                 entry["kind"] = "document"
@@ -2691,16 +2100,6 @@ def _user_content(message: str, prepared: list[dict], style: str):
     return content
 
 
-MEDIA_PART_TYPES = ("image_url", "input_image", "file", "input_file")
-
-
-def _content_has_media(content) -> bool:
-    if not isinstance(content, list):
-        return False
-    return any(isinstance(part, dict) and part.get("type") in MEDIA_PART_TYPES
-               for part in content)
-
-
 # ---------------------------------------------------------------------------
 # Aether Interaction Framework composition (L2-L7).
 #
@@ -2718,28 +2117,31 @@ def _environment_snapshot(config: dict | None = None) -> dict:
     The textual form is still provided to the model; the structured form feeds
     object resolution (windows/apps) and the AIP InteractionContext.
     """
-    config = config or load_config()
-    now = time.time()
+    config = config if config is not None else load_config()
+    cc = _computer_config(config)
+    enabled = cc.get("enabled") is not False
+    access = tuple(enabled and bool(cc.get(flag, True)) for flag in (
+        "allow_windows", "allow_launch", "allow_audio", "allow_android"))
+    # A permission or device change must invalidate even a very recent sample.
+    cache_key = (access, cc.get("adb_serial"), os.environ.get("NIRI_SOCKET"))
+    now = time.monotonic()
     with _ENVIRONMENT_LOCK:
-        cached = _ENVIRONMENT_CACHE.get("value") or {}
-        if cached and now - float(_ENVIRONMENT_CACHE.get("at") or 0) < 3.0:
-            return dict(cached)
-    windows: list[dict] = []
-    result = _niri_json(["windows"], config)
-    if result.get("ok"):
-        try:
-            parsed = json.loads(result.get("output") or "[]")
-            if isinstance(parsed, list):
-                windows = [item for item in parsed if isinstance(item, dict)]
-        except ValueError:
-            pass
-    apps = installed_apps()
-    audio = _audio_devices()
-    android = _android_environment(config)
+        if (_ENVIRONMENT_CACHE.get("key") == cache_key
+                and now - _ENVIRONMENT_CACHE["at"] < 3.0):
+            return dict(_ENVIRONMENT_CACHE["value"])
+    can_observe, can_list, can_audio, can_android = access
+    windows = _niri_windows(config) if can_observe else []
+    apps = installed_apps() if can_list else []
+    audio = _audio_devices() if can_audio else {"sinks": [], "sources": []}
+    android = (_android_ops._android_environment(android_operator_services(), config)
+               if can_android else {"connected": False})
     active = next((window for window in windows if window.get("is_focused")
                    or window.get("focused")), {})
+    if can_observe and not active:
+        active = _focused_window_info(config)
     snapshot = {
-        "prompt": environment_context(config),
+        "prompt": _environment_prompt(apps=apps, windows=windows, focused=active,
+                                      audio=audio, android=android),
         "windows": windows,
         "installed_apps": apps,
         "audio": audio,
@@ -2751,15 +2153,14 @@ def _environment_snapshot(config: dict | None = None) -> dict:
         "terminal_env": os.environ.get("XDG_CURRENT_DESKTOP") or "",
     }
     with _ENVIRONMENT_LOCK:
-        _ENVIRONMENT_CACHE["at"] = now
-        _ENVIRONMENT_CACHE["value"] = snapshot
+        _ENVIRONMENT_CACHE.update(at=now, key=cache_key, value=snapshot)
     return dict(snapshot)
 
 
 def _approval_target(capability: str, arguments) -> dict | None:
     """Resolve the target again without using the cached model context."""
     if capability == "desktop_ui_action":
-        return _DESKTOP_RUNTIME.approval_target(
+        return _desktop_runtime().approval_target(
             str(arguments.get("snapshot_id") or ""), str(arguments.get("node_id") or ""))
     if capability == "open_app":
         return {"backend": "desktop", "app_id": str(arguments.get("app_id") or "")}
@@ -2796,13 +2197,8 @@ def _approval_target(capability: str, arguments) -> dict | None:
                               "press_key", "close_window", "read_focused_app_text"}):
         target_id = str(arguments.get("window_id") or "")
         if target_id:
-            response = _niri_json(["windows"], config)
-            try:
-                windows = json.loads(response.get("output") or "[]") if response.get("ok") else []
-                window = next((item for item in windows
-                               if isinstance(item, dict) and str(item.get("id")) == target_id), {})
-            except (ValueError, TypeError):
-                window = {}
+            window = next((item for item in _niri_windows(config)
+                           if str(item.get("id")) == target_id), {})
         else:
             window = _desktop_window_for(config, app) if app else _focused_window_info(config)
         if not window or not window.get("id"):
@@ -2822,14 +2218,15 @@ def _approval_target(capability: str, arguments) -> dict | None:
 
 
 def _build_aif_runtime() -> AIFRuntime:
-    """Build the AIF runtime once; AgentRuntime owns the instance.
-
-    All ports stay late-bound to this module so the HTTP contract tests can
-    patch daemon globals; assembly lives in ``aif.terminal.bootstrap``.
-    """
+    """Connect terminal ports directly to the shared execution engine."""
+    perception = _TerminalPerception()
+    verifier = build_plan_verifier(PlanningSnapshotPorts(
+        android=lambda: android_snapshot(perception),
+        linux=lambda: linux_snapshot(perception),
+    ))
     config = load_config()
     aif_cfg = config.get("aif") if isinstance(config.get("aif"), dict) else {}
-    return _bootstrap.build_aif_runtime_from(_bootstrap.AifPorts(
+    return AIFRuntime(
         config_provider=load_config,
         state_dir=STATE_DIR,
         history_load=load_history,
@@ -2848,10 +2245,10 @@ def _build_aif_runtime() -> AIFRuntime:
         register_attachments=_register_attachments,
         review_attachment_metadata=lambda attachments: _prepare_attachments(
             attachments, metadata_only=True),
-        tts=lambda text, cfg: _tts_speak(cfg, text),
-        perception=_TerminalPerception(),
+        tts=lambda text, cfg: voice_runtime().tts_speak(cfg, text),
+        plan_verifier=verifier,
         max_steps=int(aif_cfg.get("max_steps") or 12),
-    ))
+    )
 
 
 _ANNOTATION_STATE: dict = {"revision": 0, "active": False, "summary": "",
@@ -2866,8 +2263,13 @@ _VISION_PROVIDER: object | None = None
 _VISION_SIGNATURE: tuple = ()
 
 
-def surface_services() -> SurfaceServices:
+def _build_surface_services() -> SurfaceServices:
     """Explicit dependencies for surface service construction."""
+    def stop_voice():
+        voice = _AGENT_RUNTIME.peek("voice")
+        if voice is not None:
+            voice.stop_voice()
+
     return SurfaceServices(
         state_dir=STATE_DIR,
         load_config=load_config,
@@ -2875,43 +2277,15 @@ def surface_services() -> SurfaceServices:
         surface_provider=_surface_provider,
         vision_provider=_vision_provider,
         deepseek_ocr=_deepseek_ocr,
-        extract_document_text=_extract_document_text,
+        extract_document_text=extract_document_text,
         translation_service=_translation_service,
         screen_capture=_screen_capture,
         crop_document_page=_crop_document_page,
         focused_output_geometry=_focused_output_geometry,
         caption_transcribe=_captions_transcribe,
         caption_translate=_caption_translate,
-        stop_voice=lambda: _VOICE_STATE.__setitem__("stop", True),
+        stop_voice=stop_voice,
     )
-
-
-def _writing_service() -> WritingService:
-    return _AGENT_RUNTIME.get('surface.writing')
-
-
-def _document_commands() -> DocumentCommandService:
-    return _AGENT_RUNTIME.get('surface.document_commands')
-
-
-def _office_collaboration() -> OfficeCollaborationService:
-    return _AGENT_RUNTIME.get('surface.office')
-
-
-def _office_image_editor() -> ImageEditService:
-    return _AGENT_RUNTIME.get('surface.office_image_editor')
-
-
-def _screen_capture() -> ScreenCapture:
-    return _AGENT_RUNTIME.get('surface.screen_capture')
-
-
-def _translation_service() -> TranslationService:
-    return _AGENT_RUNTIME.get('surface.translation')
-
-
-def _transfer_manager() -> TransferManager:
-    return _AGENT_RUNTIME.get('surface.transfer')
 
 
 def _caption_source(config: dict, source: str) -> str:
@@ -2921,7 +2295,7 @@ def _caption_source(config: dict, source: str) -> str:
     ``mic`` captures the configured/default microphone.
     """
     if str(source or "system") != "system":
-        return str(_voice_config(config).get("source") or "")
+        return str(voice_runtime().voice_config(config).get("source") or "")
     result = _run_command(["pactl", "get-default-sink"], config)
     name = str(result.get("output") or "").strip() if result.get("ok") else ""
     return (name + ".monitor") if name else ""
@@ -2929,15 +2303,17 @@ def _caption_source(config: dict, source: str) -> str:
 
 def _captions_transcribe(source: str, translate_to: str = "") -> dict:
     config = load_config()
-    if _voice_config(config).get("enabled") is False:
+    voice = voice_runtime()
+    options = voice.voice_config(config)
+    if options.get("enabled") is False:
         return {"ok": False, "error": "语音输入已在 Agent 设置中关闭"}
-    cfg = {**config, "voice": dict(_voice_config(config))}
+    cfg = {**config, "voice": dict(options)}
     voice = cfg["voice"]
     voice["source"] = _caption_source(config, source)
     voice["vad_silence_ms"] = min(500, max(220, int(voice.get("vad_silence_ms") or 450)))
     voice["max_seconds"] = min(8, max(3, int(voice.get("captions_max_seconds")
                                       or voice.get("max_seconds") or 8)))
-    result = _voice_listen(cfg)
+    result = voice.listen(cfg)
     if not result.get("ok"):
         message = str(result.get("error") or "没有检测到说话")
         return {"ok": False, "error": message,
@@ -2962,10 +2338,6 @@ def _surface_provider():
     runtime = aif_runtime()
     runtime.refresh()
     return runtime.provider()
-
-
-def _file_analyzer() -> FileAnalysisService:
-    return _AGENT_RUNTIME.get('surface.file_analyzer')
 
 
 def _vision_provider():
@@ -2996,13 +2368,21 @@ def _vision_provider():
     return _VISION_PROVIDER
 
 
-def _focused_output_geometry(config: dict) -> dict:
-    result = _niri_json(["focused-output"], config)
+def _niri_object(command: str, config: dict) -> dict:
+    result = _niri_json([command], config)
     if not result.get("ok"):
         return {}
     try:
-        output = json.loads(result.get("output") or "{}")
-        logical = output.get("logical") if isinstance(output, dict) else None
+        value = json.loads(result.get("output") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _focused_output_geometry(config: dict) -> dict:
+    output = _niri_object("focused-output", config)
+    try:
+        logical = output.get("logical")
         if not isinstance(logical, dict):
             return {}
         return {
@@ -3019,13 +2399,8 @@ def _focused_output_geometry(config: dict) -> dict:
 def _focused_window_geometry(config: dict) -> dict:
     """Capture just the focused document window when Niri can describe it."""
     output = _focused_output_geometry(config)
-    result = _niri_json(["focused-window"], config)
-    if not result.get("ok"):
-        return output
+    window = _niri_object("focused-window", config)
     try:
-        window = json.loads(result.get("output") or "{}")
-        if not isinstance(window, dict):
-            return output
         layout = window.get("layout") if isinstance(window.get("layout"), dict) else {}
         size = layout.get("window_size") or window.get("window_size") or []
         pos = layout.get("tile_pos_in_workspace_view") or []
@@ -3142,20 +2517,17 @@ def _office_document_text(config: dict, window_id: int | None, title: str = "") 
         path = directory / name
         if path.is_file():
             try:
-                return _extract_document_text(path, 200000) or ""
+                return extract_document_text(path, 200000) or ""
             except Exception:
                 return ""
     return ""
 
 
 def _focused_window_info(config: dict) -> dict:
-    result = _niri_json(["focused-window"], config)
-    if not result.get("ok"):
+    window = _niri_object("focused-window", config)
+    if not window:
         return {}
     try:
-        window = json.loads(result.get("output") or "{}")
-        if not isinstance(window, dict):
-            return {}
         return {"id": int(window.get("id") or 0),
                 "app_id": str(window.get("app_id") or window.get("appId") or ""),
                 "app_name": str(window.get("app_name") or window.get("appName") or ""),
@@ -3350,10 +2722,6 @@ def _document_relocate(config: dict) -> dict:
             "total": len(highlights), "screen": _ANNOTATION_STATE.get("screen", {})}
 
 
-def _document_annotator() -> DocumentAnnotator:
-    return _AGENT_RUNTIME.get('surface.document_annotator')
-
-
 def _hide_annotations_for_capture() -> None:
     """Let Quickshell remove the overlay before taking a fresh screenshot."""
     with _ANNOTATION_LOCK:
@@ -3396,34 +2764,6 @@ def _publish_annotation(result: dict) -> dict:
     return payload
 
 
-def _image_analyzer() -> ImageAnalysisService:
-    return _AGENT_RUNTIME.get('surface.image_analyzer')
-
-
-def _intent_suggester() -> IntentSuggestionService:
-    return _AGENT_RUNTIME.get('surface.intent_suggester')
-
-
-def _text_analyzer() -> TextAnalysisService:
-    return _AGENT_RUNTIME.get('surface.text_analyzer')
-
-
-def _guide_service() -> GuideService:
-    return _AGENT_RUNTIME.get('surface.guide')
-
-
-def _clipboard_analyzer() -> ClipboardAnalyzer:
-    return _AGENT_RUNTIME.get('surface.clipboard_analyzer')
-
-
-def _nl_search() -> NaturalLanguageSearch:
-    return _AGENT_RUNTIME.get('surface.nl_search')
-
-
-def _caption_service() -> LiveCaptionService:
-    return _AGENT_RUNTIME.get('surface.captions')
-
-
 def request_chat_full(config: dict, message: str, session_id: str,
                       attachments=None, options: dict | None = None,
                       terminal=None, modality=None) -> dict:
@@ -3442,7 +2782,7 @@ def request_chat_full(config: dict, message: str, session_id: str,
 
 
 def _build_execution_core() -> ExecutionCore:
-    return _bootstrap.build_execution_core_from(
+    return build_execution_core(
         runtime=aif_runtime, application=application,
         interaction=interaction_runtime,
         record_chat=lambda message: knowledge().ingest(message, source="chat"))
@@ -3549,7 +2889,7 @@ def _health_payload() -> dict:
             "provider": str(vision_cfg.get("provider") or ""),
             "model": str(vision_cfg.get("model") or ""),
         },
-        "voice": _voice_capabilities(),
+        "voice": voice_runtime().voice_capabilities(),
         "deepseek": {
             "ready": _deepseek_ready(config),
             "server_tools": (config.get("deepseek") or {}).get("server_tools"),
@@ -3934,7 +3274,7 @@ def _android_guide_step(goal: str, history: list | None = None,
     device = android_serial(config)
     if not device:
         return {"ok": False, "error": "没有可用的 Android 设备"}
-    store = ControlSessionStore(STATE_DIR / "aif.sqlite3")
+    store = _control_sessions()
     session = store.load(session_id) if session_id else None
     if session is not None and session.status in ("done", "rolled_back"):
         return {"ok": True, "goal": goal, "instruction": "目标已完成",
@@ -4002,7 +3342,7 @@ def _android_guide_step(goal: str, history: list | None = None,
 
 
 def _android_guide_rollback(session_id: str) -> dict:
-    store = ControlSessionStore(STATE_DIR / "aif.sqlite3")
+    store = _control_sessions()
     session = store.load(session_id)
     if session is None:
         return {"ok": False, "error": "找不到控制会话"}
@@ -4053,7 +3393,7 @@ def _surface_guide_rollback(body: dict):
 def _desktop_guide_step(goal: str, history: list | None = None,
                         session_id: str = "", geometry: str = "",
                         screen: str = "") -> dict:
-    store = ControlSessionStore(STATE_DIR / "aif.sqlite3")
+    store = _control_sessions()
     session = store.load(session_id) if session_id else None
     if session is not None and session.status in ("done", "rolled_back"):
         return {"ok": True, "goal": goal, "instruction": "目标已完成",
@@ -4301,7 +3641,7 @@ def _skills_payload() -> dict:
 
 
 def _captions_start_payload(source: str, translate_to: str) -> dict:
-    voice = _voice_config(load_config())
+    voice = voice_runtime().voice_config(load_config())
     source = source or str(voice.get("captions_source") or "system")
     target = translate_to if translate_to is not None else str(voice.get("captions_translate") or "")
     if target in ("none", "off"):
@@ -4442,8 +3782,7 @@ def build_api_router(*, stopping: threading.Event | None = None) -> HttpRouter:
             request.query_one("scope"))))
     router.add("GET", "/v1/aif/control-sessions", lambda request: json_response({
         "ok": True, "sessions": [
-            session.as_dict() for session in ControlSessionStore(
-                STATE_DIR / "aif.sqlite3").recent(
+            session.as_dict() for session in _control_sessions().recent(
                     int(request.query_one("limit", "10") or 10))]}))
     router.add("GET", "/v1/aif/ui-state", lambda request: json_response({
         "ok": True, **android_operator_services().ui_tracker.snapshot()}))
@@ -4509,9 +3848,7 @@ def build_api_router(*, stopping: threading.Event | None = None) -> HttpRouter:
                               "acceptance_rate": model.acceptance_rate("proactive")})
     router.add("POST", "/v1/proactive/feedback", _proactive_feedback)
     router.add("POST", "/v1/aif/memory/sync", lambda request: json_response({
-        "ok": True, **(_MEMORY_SYNC.sync_once() if _MEMORY_SYNC is not None
-                      else MemorySync(STATE_DIR / "aif.sqlite3",
-                                      peers=()).sync_once())}))
+        "ok": True, **_memory_sync().sync_once()}))
     def _memory_write(request):
         body = request.json()
         return json_response(aif_runtime().unified_memory.remember(
@@ -4529,11 +3866,11 @@ def build_api_router(*, stopping: threading.Event | None = None) -> HttpRouter:
         "ok": True, "removed": aif_runtime().unified_memory.expire(
             default_ttl_days=float(request.json().get("ttl_days") or 0))}))
     router.add("GET", "/v1/aif/memory/export", lambda request: json_response({
-        "ok": True, "records": MemoryHub(STATE_DIR / "aif.sqlite3").export_records(
+        "ok": True, "records": aif_runtime().unified_memory.hub.export_records(
             namespaces=tuple(filter(None, request.query_one("namespaces").split(","))),
             limit=int(request.query_one("limit", "10000") or 10000))}))
     router.add("POST", "/v1/aif/memory/import", lambda request: json_response({
-        "ok": True, **MemoryHub(STATE_DIR / "aif.sqlite3").import_records(
+        "ok": True, **aif_runtime().unified_memory.hub.import_records(
             request.json().get("records") or [],
             overwrite=request.json().get("overwrite") is True)}))
     router.add("GET", "/v1/aif/skills", lambda request: json_response({
@@ -4562,12 +3899,12 @@ def build_api_router(*, stopping: threading.Event | None = None) -> HttpRouter:
         verified_state=lambda task_id: verified_ledger().snapshot(task_id),
     ))
     register_voice_routes(router, VoiceRouteDependencies(
-        voice_state=lambda: dict(_VOICE_STATE),
-        voice_capabilities=_voice_capabilities,
-        wake_state=lambda: dict(_WAKE_STATE),
-        listen=lambda: _voice_listen(load_config()),
-        stop=lambda: _voice_stop(),
-        tts=lambda text: _tts_speak(load_config(), text),
+        voice_state=lambda: dict(voice_runtime().voice_state),
+        voice_capabilities=lambda: voice_runtime().voice_capabilities(),
+        wake_state=lambda: dict(voice_runtime().wake_state),
+        listen=lambda: voice_runtime().listen(load_config()),
+        stop=lambda: voice_runtime().stop_voice(),
+        tts=lambda text: voice_runtime().tts_speak(load_config(), text),
         speak=lambda text, verify: voice_runtime().speak_and_play(
             load_config(), text, verify=verify),
         playback_feedback=lambda playback_id, audible, notes:
@@ -4576,13 +3913,13 @@ def build_api_router(*, stopping: threading.Event | None = None) -> HttpRouter:
         stop_playback=lambda: voice_runtime().stop_playback(),
         phrase=lambda app, actions, context: application().voice_phrase(
             app, actions, context=context),
-        wake_start=lambda: _wake_start(load_config()),
-        wake_stop=_wake_stop,
-        wake_ack=_wake_ack))
+        wake_start=lambda: voice_runtime().wake_start(load_config()),
+        wake_stop=lambda: voice_runtime().wake_stop(),
+        wake_ack=lambda: voice_runtime().wake_ack()))
     register_mcp_routes(router, McpRouteDependencies(
-        status=lambda: _mcp_status(load_config()),
-        tools=_mcp_tools_payload,
-        call=lambda name, args: _mcp_call_tool(load_config(), name, args),
+        status=lambda: mcp_runtime().status(load_config()),
+        tools=lambda: mcp_runtime().tools_payload(),
+        call=lambda name, args: mcp_runtime().call_tool(load_config(), name, args),
         set_server=lambda name, cfg: _apply_mcp_set(name, cfg)))
     register_stream_routes(router, StreamRouteDependencies(
         snapshot=lambda: interaction_runtime().snapshot(),
@@ -4688,27 +4025,6 @@ def _migrate_config(config: dict) -> bool:
 
 def _stop_daemon_workers() -> bool:
     """Stop producers before draining the work they can submit."""
-    def stop_voice():
-        voice = _AGENT_RUNTIME.peek("voice")
-        if voice is not None:
-            return voice.stop_and_wait()
-
-    def stop_captions():
-        surface = _AGENT_RUNTIME.peek("surface.captions")
-        if surface is not None:
-            surface.stop()
-            return surface.wait(timeout=3)
-
-    def stop_activity():
-        recorder = _AGENT_RUNTIME.peek("activity")
-        if recorder is not None:
-            return recorder.stop()
-
-    def stop_transfer():
-        manager = _AGENT_RUNTIME.peek("surface.transfer")
-        if manager is not None:
-            return manager.close()
-
     def stop_workers():
         application_instance = _AGENT_RUNTIME.peek("application")
         loop = getattr(application_instance, "loop", None) if application_instance else None
@@ -4720,10 +4036,19 @@ def _stop_daemon_workers() -> bool:
 
     lifecycle = Lifecycle()
     lifecycle.add("workers", stop_workers)
-    lifecycle.add("transfer", stop_transfer)
-    lifecycle.add("activity", stop_activity)
-    lifecycle.add("captions", stop_captions)
-    lifecycle.add("voice", stop_voice)
+    if (manager := _AGENT_RUNTIME.peek("surface.transfer")) is not None:
+        lifecycle.add("transfer", manager.close)
+    if (recorder := _AGENT_RUNTIME.peek("activity")) is not None:
+        lifecycle.add("activity", recorder.stop)
+    if (captions := _AGENT_RUNTIME.peek("surface.captions")) is not None:
+        def stop_captions():
+            captions.stop()
+            return captions.wait(timeout=3)
+        lifecycle.add("captions", stop_captions)
+    if (voice := _AGENT_RUNTIME.peek("voice")) is not None:
+        lifecycle.add("voice", voice.stop_and_wait)
+    if (sync := _AGENT_RUNTIME.peek("memory_sync")) is not None:
+        lifecycle.add("memory_sync", sync.stop)
     return all(item["ok"] for item in lifecycle.close())
 
 
@@ -4735,7 +4060,8 @@ def _finish_daemon_shutdown(servers: DaemonServers, *, live_drained: bool = True
     mcp = _AGENT_RUNTIME.peek("mcp")
     if mcp is not None and not mcp.close():
         return False
-    _AGENT_RUNTIME.close()
+    # These services have already been drained above, including the MCP barrier.
+    _AGENT_RUNTIME.close(drained={"voice", "mcp", "surface.transfer", "memory_sync"})
     return True
 
 
@@ -4744,57 +4070,69 @@ def _stop_signal(_signum, _frame) -> None:
     raise KeyboardInterrupt
 
 
-_VOICE_STATE = voice_runtime().voice_state
-_VOICE_LOCK = voice_runtime().voice_lock
-_WAKE_STATE = voice_runtime().wake_state
+def _build_memory_sync() -> MemorySync:
+    memory = load_config().get("memory")
+    config = memory if isinstance(memory, dict) else {}
+    peers = [str(peer) for peer in config.get("sync_peers") or () if str(peer).strip()]
+    return MemorySync(
+        aif_runtime().unified_memory.hub, peers=peers,
+        token=str(config.get("sync_token") or _API_AUTH.token()) if peers else "",
+        interval=float(config.get("sync_interval") or 300) if peers else 300)
 
 
-# Composition root: module accessors now delegate to one AgentRuntime.
+# Registration returns a lazy accessor. Only AgentRuntime owns these instances.
 _AGENT_RUNTIME = AgentRuntime()
-_bootstrap.register_services(
-    _AGENT_RUNTIME,
-    {
-        "activity": _build_activity_recorder,
-        "knowledge": _build_knowledge,
-        "ledger": _build_verified_ledger,
-        "plugins": _build_plugin_loader,
-        "mcp": mcp_runtime,
-        "voice": voice_runtime,
-        "application": _build_application,
-        "interaction": _build_interaction_runtime,
-        "aif": _build_aif_runtime,
-        "execution": _build_execution_core,
-    },
-    _bootstrap.surface_factories(lambda: surface_services()),
+activity_recorder = _AGENT_RUNTIME.register("activity", _build_activity_recorder)
+knowledge = _AGENT_RUNTIME.register("knowledge", _build_knowledge)
+verified_ledger = _AGENT_RUNTIME.register("ledger", _build_verified_ledger)
+_AGENT_RUNTIME.register("plugins", _build_plugin_loader)
+mcp_runtime = _AGENT_RUNTIME.register("mcp", _build_mcp_runtime)
+voice_runtime = _AGENT_RUNTIME.register("voice", _build_voice_runtime)
+application = _AGENT_RUNTIME.register("application", _build_application)
+interaction_runtime = _AGENT_RUNTIME.register("interaction", _build_interaction_runtime)
+aif_runtime = _AGENT_RUNTIME.register("aif", _build_aif_runtime)
+execution_core = _AGENT_RUNTIME.register("execution", _build_execution_core)
+_memory_sync = _AGENT_RUNTIME.register("memory_sync", _build_memory_sync)
+_desktop_runtime = _AGENT_RUNTIME.register("desktop", DesktopRuntime.linux)
+_control_sessions = _AGENT_RUNTIME.register(
+    "control_sessions", lambda: ControlSessionStore(STATE_DIR / "aif.sqlite3"))
+android_operator_services = _AGENT_RUNTIME.register("android", _build_android_operator)
+_artifact_store = _AGENT_RUNTIME.register(
+    "artifacts", lambda: ArtifactStore(STATE_DIR / "aif.sqlite3"))
+_tool_catalog_services = _AGENT_RUNTIME.register("catalog", _build_tool_catalog)
+_tool_services = _AGENT_RUNTIME.register("tools", _build_tool_services)
+surface_services = _AGENT_RUNTIME.register("surfaces", _build_surface_services)
+
+
+def _surface(name, build):
+    return _AGENT_RUNTIME.register("surface." + name, lambda: build(surface_services()))
+
+
+_writing_service = _surface("writing", surfaces.build_writing)
+_document_commands = _surface("document_commands", surfaces.build_document_commands)
+_office_collaboration = _surface("office", surfaces.build_office)
+_office_image_editor = _surface("office_image_editor", surfaces.build_office_image_editor)
+_screen_capture = _surface("screen_capture", surfaces.build_screen_capture)
+_translation_service = _surface("translation", surfaces.build_translation)
+_transfer_manager = _surface("transfer", surfaces.build_transfer)
+_file_analyzer = _surface("file_analyzer", surfaces.build_file_analyzer)
+_document_annotator = _surface("document_annotator", surfaces.build_document_annotator)
+_image_analyzer = _surface("image_analyzer", surfaces.build_image_analyzer)
+_intent_suggester = _surface("intent_suggester", surfaces.build_intent_suggester)
+_text_analyzer = _surface("text_analyzer", surfaces.build_text_analyzer)
+_guide_service = _surface("guide", surfaces.build_guide)
+_clipboard_analyzer = _surface("clipboard_analyzer", surfaces.build_clipboard_analyzer)
+_nl_search = _surface("nl_search", surfaces.build_nl_search)
+_caption_service = _surface("captions", surfaces.build_captions)
+
+_TOOL_PORT = ToolPortDependencies(
+    catalog_specs=_tool_catalog_specs,
+    catalog_services=_tool_catalog_services,
+    computer_config=_computer_config,
+    artifacts=_artifact_store,
+    platform_execute=_execute_platform_tool,
+    tool_services=_tool_services,
 )
-
-
-def activity_recorder():
-    return _AGENT_RUNTIME.get("activity")
-
-
-def knowledge():
-    return _AGENT_RUNTIME.get("knowledge")
-
-
-def verified_ledger():
-    return _AGENT_RUNTIME.get("ledger")
-
-
-def application():
-    return _AGENT_RUNTIME.get("application")
-
-
-def interaction_runtime():
-    return _AGENT_RUNTIME.get("interaction")
-
-
-def aif_runtime():
-    return _AGENT_RUNTIME.get("aif")
-
-
-def execution_core():
-    return _AGENT_RUNTIME.get("execution")
 
 
 def _migrate_state_databases() -> list[dict]:
@@ -4804,9 +4142,6 @@ def _migrate_state_databases() -> list[dict]:
     except Exception as error:
         print(f"[clavis-agent] schema migration failed: {error}", flush=True)
         return []
-
-
-_MEMORY_SYNC = None
 
 
 def _build_realtime_server(config: dict):
@@ -4831,7 +4166,7 @@ def _build_realtime_server(config: dict):
             AgentBrain(request_chat_full, load_config),
             audio_factory=microphone,
             watch_factory=lambda emit: DesktopWatch(
-                _DESKTOP_RUNTIME, load_config, emit=emit,
+                _desktop_runtime(), load_config, emit=emit,
                 windows=lambda: _niri_windows(load_config())),
             narrate=options.get("narrate_tools") is True,
             auto_speak=(load_config().get("voice") or {}).get("auto_speak") is not False,
@@ -4842,7 +4177,6 @@ def _build_realtime_server(config: dict):
 
 
 def main() -> int:
-    global _MEMORY_SYNC
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     _API_AUTH.token()
@@ -4906,16 +4240,10 @@ def main() -> int:
                   f"{operation_stats.get('claimed', 0)} claimed; "
                   "inspect unresolved operations before retrying",
                   flush=True)
-        memory_cfg = config.get("memory") if isinstance(config.get("memory"), dict) else {}
-        peers = [str(item) for item in (memory_cfg.get("sync_peers") or [])
-                 if str(item).strip()]
-        if peers:
-            _MEMORY_SYNC = MemorySync(
-                STATE_DIR / "aif.sqlite3", peers=peers,
-                token=str(memory_cfg.get("sync_token") or _API_AUTH.token()),
-                interval=float(memory_cfg.get("sync_interval") or 300))
-            _MEMORY_SYNC.start()
-            print(f"[clavis-agent] memory sync: {len(peers)} peer(s)", flush=True)
+        if memory_cfg.get("sync_peers"):
+            sync = _memory_sync()
+            sync.start()
+            print(f"[clavis-agent] memory sync: {len(sync.peers)} peer(s)", flush=True)
     except Exception as error:
         print(f"[clavis-agent] AIF init failed: {error}", flush=True)
     try:

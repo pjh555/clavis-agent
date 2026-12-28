@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -9,6 +10,31 @@ from aif.memory_sync import MemorySync
 
 
 class MemorySyncTests(unittest.TestCase):
+    def test_blocked_peer_does_not_write_or_start_another_fetch_after_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            hub = MemoryHub(Path(temp) / "worker.sqlite3")
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+
+            def fetch(peer):
+                calls.append(peer)
+                entered.set()
+                release.wait(3)
+                return {"records": [{}]}
+
+            sync = MemorySync(hub, peers=("first", "second"), fetch=fetch)
+            self.assertIs(sync.hub, hub)
+            sync.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(sync.stop(timeout=0))
+            finally:
+                release.set()
+                self.assertTrue(sync.stop(timeout=2))
+            self.assertEqual(calls, ["first"])
+            self.assertEqual(sync.last["imported"], 0)
+            self.assertFalse(sync.last["errors"])
+
     def test_pull_imports_peer_records(self):
         with tempfile.TemporaryDirectory() as temp:
             source = MemoryHub(Path(temp) / "source.sqlite3")

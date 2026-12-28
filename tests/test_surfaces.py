@@ -157,6 +157,21 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(sanitize_name("../../a:b?.txt"), "a_b_.txt")
         self.assertTrue(sanitize_name("").startswith("transfer-"))
 
+    def test_device_discovery_reports_the_runner_failure(self):
+        manager = self.manager(adb="device-bridge")
+        calls = []
+
+        def failed(command, **kwargs):
+            calls.append(command)
+            return {"ok": False, "error": "bridge unavailable"}
+
+        manager.runner = failed
+        result = manager.list_devices()
+        self.assertEqual(calls, [["device-bridge", "devices", "-l"]])
+        self.assertEqual(result["devices"], [])
+        self.assertFalse(result["backends"]["adb"]["available"])
+        self.assertEqual(result["backends"]["adb"]["error"], "bridge unavailable")
+
     def test_list_devices(self):
         result = self.manager().list_devices()
         self.assertTrue(result["ok"])

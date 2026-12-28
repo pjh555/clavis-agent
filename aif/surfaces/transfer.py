@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -132,8 +131,9 @@ class TransferManager:
         cfg = config.get("transfer")
         return cfg if isinstance(cfg, dict) else {}
 
-    def _adb(self) -> str:
-        return str(self._config().get("adb") or shutil.which("adb") or "adb")
+    @staticmethod
+    def _adb(config: dict) -> str:
+        return str(config.get("adb") or "adb")
 
     def _timeout(self) -> int:
         try:
@@ -179,21 +179,17 @@ class TransferManager:
     # ------------------------------------------------------------------
     def list_devices(self) -> dict:
         cfg = self._config()
-        adb_available = bool(shutil.which(self._adb()) or Path(self._adb()).is_file())
-        adb_devices: list[dict] = []
-        error = ""
-        if adb_available:
-            result = self.runner([self._adb(), "devices", "-l"], timeout=15, job_id="")
-            if result.get("ok"):
-                adb_devices = parse_adb_devices(result.get("output") or "")
-            else:
-                error = str(result.get("error") or "")
+        # The configured runner owns discovery, including remote device backends.
+        adb = self._adb(cfg)
+        result = self.runner([adb, "devices", "-l"], timeout=15, job_id="")
+        adb_devices = parse_adb_devices(result.get("output") or "") if result.get("ok") else []
+        error = str(result.get("error") or "")
         script = str(cfg.get("mishare_script") or "")
         return {
             "ok": True,
             "devices": adb_devices,
             "backends": {
-                "adb": {"available": adb_available, "devices": len(adb_devices),
+                "adb": {"available": bool(result.get("ok")), "devices": len(adb_devices),
                         "error": error},
                 "mishare": {"available": bool(script and Path(script).is_file()),
                             "script": script, "phone_ip": str(cfg.get("phone_ip") or ""),
@@ -239,7 +235,7 @@ class TransferManager:
         job = TransferJob(job_id=uuid.uuid4().hex[:12], direction="push", backend="adb",
                           device=str(device or ""), source=str(local), destination=target,
                           bytes=size, bytes_label=_human_bytes(size))
-        return self._start(job, self._push_command(job))
+        return self._start(job, self._adb_command(cfg, job))
 
     def pull(self, remote_path: str, *, device: str = "", local_dir: str = "") -> dict:
         cfg = self._config()
@@ -257,7 +253,7 @@ class TransferManager:
         job = TransferJob(job_id=uuid.uuid4().hex[:12], direction="pull", backend="adb",
                           device=str(device or ""), source=remote,
                           destination=str(destination))
-        return self._start(job, self._pull_command(job))
+        return self._start(job, self._adb_command(cfg, job))
 
     def receive_mishare(self, *, phone_ip: str = "", port: int = 0) -> dict:
         cfg = self._config()
@@ -290,17 +286,9 @@ class TransferManager:
                           source="MiShare", destination=str(output))
         return self._start(job, argv)
 
-    def _push_command(self, job: TransferJob) -> list[str]:
-        command = [self._adb()]
-        if job.device:
-            command += ["-s", job.device]
-        return command + ["push", job.source, job.destination]
-
-    def _pull_command(self, job: TransferJob) -> list[str]:
-        command = [self._adb()]
-        if job.device:
-            command += ["-s", job.device]
-        return command + ["pull", job.source, job.destination]
+    def _adb_command(self, config: dict, job: TransferJob) -> list[str]:
+        device = ["-s", job.device] if job.device else []
+        return [self._adb(config), *device, job.direction, job.source, job.destination]
 
     def _start(self, job: TransferJob, command: list[str]) -> dict:
         with self._idle:

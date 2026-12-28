@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aif.action_context import ActionContext, action_scope
 from aif.desktop.system import SYSTEM_TOOLS
@@ -57,6 +57,128 @@ class DuplexSessionTests(unittest.TestCase):
                 return event
         self.fail(f"missing {kind}, got {seen}")
 
+    def test_idle_and_text_sessions_skip_audio_work(self):
+        self.create(Mock(return_value={"text": "仅文字"}))
+        self.live.handle({"type": "ping"})
+        self.until("pong")
+        self.assertFalse(self.live._workers)
+        with patch("aif.realtime.session.Sentences") as split:
+            self.live.handle({"type": "text", "text": "你好"})
+            self.until("turn.done")
+            split.assert_not_called()
+        self.assertEqual(len(self.live._workers), 1)
+        self.assertFalse(hasattr(self, "mic"))
+
+    def test_both_providers_blocked_only_latest_turn_survives(self):
+        release = threading.Event()
+        calls = []
+
+        def brain(turn, emit, context):
+            calls.append(turn.text)
+            emit({"type": "delta", "text": turn.text})
+            if turn.text in ("one", "two"):
+                release.wait(3)
+            return {"text": turn.text}
+
+        self.create(brain)
+        self.addCleanup(release.set)
+        for text in ("one", "two"):
+            self.live.handle({"type": "text", "text": text})
+            self.until("response.delta")
+            self.live.handle({"type": "stop"})
+            self.until("stopped")
+        for text in ("discard", "latest"):
+            self.live.handle({"type": "text", "text": text})
+        self.live.handle({"type": "ping"})
+        self.until("pong")
+        self.assertEqual(calls, ["one", "two"])
+        release.set()
+        self.assertEqual(self.until("response.done")["text"], "latest")
+        self.until("turn.done")
+        self.assertEqual(calls, ["one", "two", "latest"])
+
+    def test_stop_during_device_load_drops_old_callbacks_and_releases_worker(self):
+        loading, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        class SlowMic(Mic):
+            def start(self):
+                loading.set()
+                release.wait(3)
+
+            def close(self):
+                closed.set()
+
+        brain = Mock(return_value={})
+        self.create(brain, microphone=SlowMic)
+        self.addCleanup(release.set)
+        self.live.handle({"type": "audio.start"})
+        self.assertTrue(loading.wait(1))
+        old = self.mic
+        self.live.handle({"type": "audio.stop"})
+        self.until("audio.stopping")
+        self.assertFalse(old.is_active())
+        self.live.handle({"type": "audio.start"})
+        self.live.handle({"type": "ping"})
+        self.until("pong")
+        release.set()
+        self.assertEqual(self.live.recv(1)["type"], "audio.stopped")
+        self.assertTrue(closed.is_set())
+        self.assertEqual(self.live.recv(1)["type"], "audio.started")
+        self.assertIsNot(old, self.mic)
+        old.on_start()
+        old.on_final("late")
+        self.live.handle({"type": "audio.stop"})
+        self.until("audio.stopped")
+        with self.live._cv:
+            self.assertNotIn("audio", self.live._workers)
+        brain.assert_not_called()
+
+    def test_stop_waits_for_approval_revocation_before_next_turn(self):
+        revoking, release, submitted = threading.Event(), threading.Event(), threading.Event()
+
+        def revoke(task_id):
+            revoking.set()
+            return release.wait(3)
+
+        def brain(turn, emit, context):
+            if turn.text == "ask":
+                return {"status": "waiting_confirmation", "task_id": "pending"}
+            submitted.set()
+            return {"text": turn.text}
+
+        self.create(brain, cancel_task=revoke)
+        self.addCleanup(release.set)
+        self.live.handle({"type": "text", "text": "ask"})
+        self.until("turn.done")
+        self.live.handle({"type": "stop"})
+        self.assertTrue(revoking.wait(1))
+        self.live.handle({"type": "text", "text": "next"})
+        self.live.handle({"type": "ping"})
+        self.until("pong")
+        self.assertFalse(submitted.is_set())
+        release.set()
+        self.assertTrue(self.until("approval.revoked")["ok"])
+        self.assertEqual(self.until("response.done")["text"], "next")
+
+    def test_close_during_inference_revokes_late_approval_once(self):
+        running, release = threading.Event(), threading.Event()
+        cancel_task = Mock(return_value=True)
+
+        def brain(turn, emit, context):
+            running.set()
+            release.wait(3)
+            return {"status": "waiting_confirmation", "task_id": "late"}
+
+        self.create(brain, cancel_task=cancel_task)
+        self.addCleanup(release.set)
+        self.live.handle({"type": "text", "text": "ask"})
+        self.assertTrue(running.wait(1))
+        self.assertFalse(self.live.close(timeout=0))
+        release.set()
+        self.assertTrue(self.live.close())
+        self.assertIsNone(self.live.recv(0))
+        cancel_task.assert_called_once_with("late")
+
     def test_new_turn_does_not_wait_for_a_blocked_provider(self):
         release, drained = threading.Event(), threading.Event()
         calls = []
@@ -83,6 +205,56 @@ class DuplexSessionTests(unittest.TestCase):
         release.set()
         self.assertTrue(drained.wait(1))
         self.assertIsNone(self.live.recv(0.04))
+
+    def test_audio_ready_mid_turn_speaks_only_new_text_and_final_suffix(self):
+        release = threading.Event()
+
+        class FastMic(Mic):
+            def speak(self, phrase, cancelled):
+                self.rendered.append(phrase)
+
+        def brain(turn, emit, context):
+            emit({"type": "delta", "text": "静音期间"})
+            release.wait(3)
+            emit({"type": "delta", "text": "现在开始。"})
+            return {"text": "静音期间现在开始。结束。"}
+
+        self.create(brain, microphone=FastMic)
+        self.addCleanup(release.set)
+        self.live.handle({"type": "text", "text": "演示"})
+        self.until("response.delta")
+        self.live.handle({"type": "audio.start"})
+        self.until("audio.started")
+        release.set()
+        self.until("turn.done")
+        self.assertEqual(self.mic.rendered, ["现在开始。", "结束。"])
+
+    def test_audio_ready_before_nonstreaming_reply_rejects_late_deltas(self):
+        running, release = threading.Event(), threading.Event()
+        callbacks = []
+
+        def brain(turn, emit, context):
+            callbacks.append(emit)
+            running.set()
+            release.wait(3)
+            return {"text": "完整回答。"}
+
+        self.create(brain)
+        self.addCleanup(release.set)
+        self.live.handle({"type": "text", "text": "演示"})
+        self.assertTrue(running.wait(1))
+        self.live.handle({"type": "audio.start"})
+        self.until("audio.started")
+        release.set()
+        self.until("playback.started")
+        self.assertTrue(self.mic.idle.wait(1))
+        callbacks[0]({"type": "delta", "text": "已结束。"})
+        self.live.handle({"type": "ping"})
+        self.assertEqual(self.live.recv(1)["type"], "pong")
+        self.live.handle({"type": "stop"})
+        self.until("stopped")
+        self.assertTrue(self.mic.interrupted.is_set())
+        self.assertEqual(self.mic.rendered, ["完整回答。"])
 
     def test_playback_starts_before_generation_ends_and_voice_interrupts(self):
         running, exit_provider = threading.Event(), threading.Event()

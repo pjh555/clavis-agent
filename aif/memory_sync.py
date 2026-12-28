@@ -18,10 +18,10 @@ from .memory_hub import MemoryHub
 
 
 class MemorySync:
-    def __init__(self, path: str | Path, *, peers: Iterable[str],
+    def __init__(self, path: str | Path | MemoryHub, *, peers: Iterable[str],
                  token: str = "", interval: float = 300.0,
                  fetch: Callable[[str], dict] | None = None):
-        self.hub = MemoryHub(path)
+        self.hub = path if isinstance(path, MemoryHub) else MemoryHub(path)
         self.peers = tuple(str(item).rstrip("/") for item in peers if str(item).strip())
         self.token = str(token or "")
         self.interval = max(30.0, float(interval))
@@ -44,8 +44,12 @@ class MemorySync:
         imported = conflicts = skipped = 0
         errors = []
         for peer in self.peers:
+            if self._stop.is_set():
+                break
             try:
                 payload = self._fetch(peer)
+                if self._stop.is_set():
+                    break
                 result = self.hub.import_records(payload.get("records") or [])
                 imported += int(result.get("imported") or 0)
                 conflicts += int(result.get("conflicts") or 0)
@@ -70,5 +74,13 @@ class MemorySync:
                                         daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def close(self) -> None:
+        self.stop()
+
+    def stop(self, timeout: float = 3.0) -> bool:
+        """Report a blocked fetch so the daemon keeps its dependencies alive."""
         self._stop.set()
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()

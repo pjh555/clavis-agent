@@ -14,22 +14,23 @@ from typing import Any, Callable
 
 from ..cognitive.base import ModelRequest
 
-_DOCUMENT = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".odt", ".odp", ".ods"}
+DOCUMENT_EXTENSIONS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".odt", ".odp", ".ods"}
 _IMAGE = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
 _CODE = {".py", ".js", ".ts", ".tsx", ".jsx", ".qml", ".rs", ".go", ".java", ".c", ".cc",
-         ".cpp", ".h", ".hpp", ".sh", ".bash", ".lua", ".php", ".rb", ".kt", ".md", ".txt",
-         ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css"}
+         ".cpp", ".h", ".hpp", ".sh", ".bash", ".lua", ".php", ".rb", ".kt"}
+_TEXT = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css"}
 _AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
 _VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 
 
-def classify(path: str) -> str:
+def classify(path: str, *, include_text: bool = True) -> str:
+    """File analysis treats plain text as code. Action suggestions keep it generic."""
     suffix = Path(str(path or "")).suffix.lower()
-    if suffix in _DOCUMENT:
+    if suffix in DOCUMENT_EXTENSIONS:
         return "document"
     if suffix in _IMAGE:
         return "image"
-    if suffix in _CODE:
+    if suffix in _CODE or (include_text and suffix in _TEXT):
         return "code"
     if suffix in _AUDIO:
         return "audio"
@@ -38,10 +39,10 @@ def classify(path: str) -> str:
     return "file"
 
 
-def _clean_ocr(text: str) -> str:
+def clean_ocr_text(text: str) -> str:
     value = str(text or "")
-    value = re.sub(r"<[｜|]ref[｜|]>.*?<[｜|]/ref[｜|]>", " ", value)
-    value = re.sub(r"<[｜|]box[｜|]>.*?<[｜|]/box[｜|]>", " ", value)
+    value = re.sub(r"<[｜|]ref[｜|]>.*?<[｜|]/ref[｜|]>", " ", value, flags=re.S)
+    value = re.sub(r"<[｜|]box[｜|]>.*?<[｜|]/box[｜|]>", " ", value, flags=re.S)
     value = re.sub(r"<[｜|][^｜|]*[｜|]>|\[\[[^\]]*\]\]", " ", value)
     value = re.sub(r"[ \t]+", " ", value)
     value = re.sub(r"\n\s*\n+", "\n\n", value)
@@ -74,8 +75,8 @@ class FileAnalysisService:
                 joined = "\n\n".join(
                     str(page.get("text") if isinstance(page, dict) else page or "")
                     for page in pages).strip()
-                return kind, _truncate(_clean_ocr(joined or text))
-            return kind, _truncate(_clean_ocr(str(pages or text)))
+                return kind, _truncate(clean_ocr_text(joined or text))
+            return kind, _truncate(clean_ocr_text(str(pages or text)))
         if kind == "audio" or kind == "video":
             return kind, ""
         data = path.read_bytes()[:self.max_bytes]

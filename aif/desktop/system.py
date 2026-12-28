@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from ..action_context import action_cancelled
 from ..platform.linux import parse_windows, volume_command
+from ..tool_schema import validate_tool_arguments
+from .protocol import failure
+from .tools import ACTION, DESKTOP_TOOLS, TREE, denied_permission
 
 if TYPE_CHECKING:
     from ..platform_tools import ToolServices
@@ -20,16 +23,6 @@ _DENIED = {
     "allow_audio": "音频设备操作未启用",
     "allow_launch": "启动应用未启用",
 }
-
-
-def _tool(handler: Callable, *permissions: str) -> Callable:
-    def dispatch(services: ToolServices, name: str, config: dict, arguments: dict,
-                 session_id: str, cc: dict) -> dict:
-        for permission in permissions:
-            if not cc.get(permission, True):
-                return services.error(_DENIED[permission])
-        return handler(services, name, config, arguments)
-    return dispatch
 
 
 def _action(services: ToolServices, name: str, config: dict, value: str | int,
@@ -242,8 +235,6 @@ def _focused_text(services: ToolServices, name, config, args) -> dict:
     if args.get("window_id") is not None:
         if window_id is None or window_id <= 0:
             return services.error("缺少有效的窗口 id")
-        if not services.computer_config(config).get("allow_windows", True):
-            return services.error(_DENIED["allow_windows"])
     limit = _integer(args.get("max_chars")) or 24000
     return services.read_focused_text(config, window_id, max(1000, min(120000, limit)))
 
@@ -268,26 +259,47 @@ def _volume(services: ToolServices, name, config, args) -> dict:
     return _action(services, name, config, percent, volume_command(percent))
 
 
-SYSTEM_TOOLS = {
-    "list_installed_apps": _tool(_installed),
-    "open_app": _tool(_open_app, "allow_launch"),
-    "open_url": _tool(_open_url, "allow_launch"),
-    "list_windows": _tool(_windows, "allow_windows"),
-    "list_monitors": _tool(_monitors, "allow_windows"),
-    "focus_monitor": _tool(_monitor_action, "allow_windows"),
-    "move_window_to_monitor": _tool(_monitor_action, "allow_windows"),
-    "focus_window": _tool(_window_action, "allow_windows"),
-    "close_window": _tool(_window_action, "allow_windows"),
-    "toggle_fullscreen": _tool(_window_action, "allow_windows"),
-    "desktop_click": _tool(_pointer, "allow_input"),
-    "desktop_move": _tool(_pointer, "allow_input"),
-    "press_key": _tool(_key, "allow_input"),
-    "key_combo": _tool(_key, "allow_input"),
-    "type_text": _tool(_text, "allow_input"),
-    "set_clipboard": _tool(_text, "allow_clipboard"),
-    "get_clipboard": _tool(_clipboard, "allow_clipboard"),
-    "read_focused_app_text": _tool(_focused_text, "allow_input", "allow_clipboard"),
-    "list_audio_devices": _tool(_devices, "allow_audio"),
-    "set_default_audio_device": _tool(_devices, "allow_audio"),
-    "set_audio_volume": _tool(_volume, "allow_audio"),
+_HANDLERS = {
+    "list_installed_apps": _installed,
+    "open_app": _open_app,
+    "open_url": _open_url,
+    "list_windows": _windows,
+    "list_monitors": _monitors,
+    "focus_monitor": _monitor_action,
+    "move_window_to_monitor": _monitor_action,
+    "focus_window": _window_action,
+    "close_window": _window_action,
+    "toggle_fullscreen": _window_action,
+    "desktop_click": _pointer,
+    "desktop_move": _pointer,
+    "press_key": _key,
+    "key_combo": _key,
+    "type_text": _text,
+    "set_clipboard": _text,
+    "get_clipboard": _clipboard,
+    "read_focused_app_text": _focused_text,
+    "list_audio_devices": _devices,
+    "set_default_audio_device": _devices,
+    "set_audio_volume": _volume,
 }
+
+
+def _dispatch(services: ToolServices, name: str, config: dict, arguments: dict,
+              session_id: str, cc: dict) -> dict:
+    denied = denied_permission(name, cc, arguments)
+    if name in (TREE, ACTION):
+        if denied:
+            return failure("forbidden", "Desktop observation or input disabled.")
+        errors = validate_tool_arguments(DESKTOP_TOOLS[name].parameters(), arguments)
+        if errors:
+            return failure("invalid_request", errors[0])
+        if services.desktop is None:
+            return failure("unavailable", "No desktop service is attached.")
+        handle = services.desktop.observe if name == TREE else services.desktop.act
+        return handle(session_id, **arguments)
+    if denied:
+        return services.error(_DENIED[denied])
+    return _HANDLERS[name](services, name, config, arguments)
+
+
+SYSTEM_TOOLS = dict.fromkeys((*_HANDLERS, TREE, ACTION), _dispatch)

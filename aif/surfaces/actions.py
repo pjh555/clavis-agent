@@ -11,14 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .apps import resolve_app
-
-
-_DOCUMENT = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".odt", ".odp", ".ods"}
-_IMAGE = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
-_CODE = {".py", ".js", ".ts", ".tsx", ".jsx", ".qml", ".rs", ".go", ".java", ".c", ".cc",
-         ".cpp", ".h", ".hpp", ".sh", ".bash", ".lua", ".php", ".rb", ".kt"}
-_AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
-_VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+from .files import DOCUMENT_EXTENSIONS, classify
 
 
 def _action(action_id: str, label: str, icon: str, *, kind: str = "surface",
@@ -43,22 +36,7 @@ _DOCUMENT_APP_WORDS = ("wps", "libreoffice", "soffice", "evince", "okular", "zat
 def _document_window(app_id: str, title: str) -> bool:
     value = (str(app_id or "") + " " + str(title or "")).lower()
     return any(word in value for word in _DOCUMENT_APP_WORDS) or any(
-        value.rstrip().endswith(suffix) for suffix in _DOCUMENT)
-
-
-def _file_kind(path: str) -> str:
-    suffix = Path(str(path or "")).suffix.lower()
-    if suffix in _DOCUMENT:
-        return "document"
-    if suffix in _IMAGE:
-        return "image"
-    if suffix in _CODE:
-        return "code"
-    if suffix in _AUDIO:
-        return "audio"
-    if suffix in _VIDEO:
-        return "video"
-    return "file"
+        value.rstrip().endswith(suffix) for suffix in DOCUMENT_EXTENSIONS)
 
 
 def suggest(context: dict[str, Any]) -> dict:
@@ -92,7 +70,7 @@ def suggest(context: dict[str, Any]) -> dict:
             _action("ask", "问 Agent", "smart_toy", params={"text": text}),
         ]
     elif kind == "files" and files:
-        kinds = {_file_kind(path) for path in files}
+        kinds = {classify(path, include_text=False) for path in files}
         if "image" in kinds:
             actions.append(_action("recognize", "识图 / 描述", "image_search",
                                    params={"files": files}))

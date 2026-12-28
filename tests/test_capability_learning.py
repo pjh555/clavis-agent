@@ -72,6 +72,22 @@ class CapabilityLearningTests(unittest.TestCase):
             self.assertIn("before_success", result.variables)
             self.assertIn("after_success", result.variables)
 
+    def test_multiple_nodes_share_one_statistics_transaction(self):
+        with tempfile.TemporaryDirectory() as temp:
+            learner = CapabilityLearner(Path(temp) / "aif.sqlite3")
+            failed = PlanNode("a", "first", capability="app_task")
+            failed.status = NodeStatus.FAILED
+            failed.error = "permission denied"
+            retry = PlanNode("b", "second", capability="app_task")
+            retry.status = NodeStatus.DONE
+            retry.result = {"foreground_after": "Editor"}
+            plan = TaskPlan("p", "x", [failed, retry])
+            learner.observe_plan(plan, PlanRun(plan=plan))
+            stats = learner.stats("app_task")
+            self.assertEqual((stats["samples"], stats["successes"], stats["failures"]), (2, 1, 1))
+            claims = {claim.name for claim in learner.causal.claims("app_task")}
+            self.assertTrue({"permission_granted", "foreground_changed"} <= claims)
+
     def test_observe_and_apply(self):
         with tempfile.TemporaryDirectory() as temp:
             learner = CapabilityLearner(Path(temp) / "aif.sqlite3")

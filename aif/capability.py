@@ -23,6 +23,7 @@ from .operations import OperationJournal
 from .observability import TraceStore
 from .resources import ResourceArbiter
 from .desktop.targets import task_backends
+from .desktop.tools import DESKTOP_TOOLS, TREE, denied_permission
 from .exec_policy import ExecPolicy
 from .trace import current_trace
 from .workers import WorkerPool
@@ -35,30 +36,8 @@ from .protocol import (
 
 # Tool name -> permission flag in computer_control (or an extension namespace).
 TOOL_PERMISSIONS: dict[str, str] = {
-    "list_installed_apps": "allow_launch",
-    "open_app": "allow_launch",
-    "open_url": "allow_launch",
-    "desktop_ui_tree": "allow_windows",
-    "desktop_ui_action": "allow_input",
-    "list_windows": "allow_windows",
-    "focus_window": "allow_windows",
-    "list_monitors": "allow_windows",
+    **{name: tool.permissions[0] for name, tool in DESKTOP_TOOLS.items()},
     "annotate_document": "allow_windows",
-    "focus_monitor": "allow_windows",
-    "move_window_to_monitor": "allow_windows",
-    "close_window": "allow_windows",
-    "toggle_fullscreen": "allow_windows",
-    "type_text": "allow_input",
-    "press_key": "allow_input",
-    "key_combo": "allow_input",
-    "desktop_move": "allow_input",
-    "desktop_click": "allow_input",
-    "set_clipboard": "allow_clipboard",
-    "get_clipboard": "allow_clipboard",
-    "read_focused_app_text": "allow_input",
-    "list_audio_devices": "allow_audio",
-    "set_default_audio_device": "allow_audio",
-    "set_audio_volume": "allow_audio",
     "create_document": "allow_documents",
     "office_get_status": "allow_documents",
     "office_get_context": "allow_documents",
@@ -95,29 +74,17 @@ TOOL_PERMISSIONS: dict[str, str] = {
 }
 
 TOOL_RISK: dict[str, RiskLevel] = {
+    **{name: tool.risk for name, tool in DESKTOP_TOOLS.items()},
     "run_shell": RiskLevel.HIGH,
-    "close_window": RiskLevel.MEDIUM,
-    "type_text": RiskLevel.MEDIUM,
-    "press_key": RiskLevel.MEDIUM,
-    "key_combo": RiskLevel.MEDIUM,
-    "desktop_move": RiskLevel.LOW,
-    "desktop_click": RiskLevel.HIGH,
-    "desktop_ui_action": RiskLevel.HIGH,
-    "open_app": RiskLevel.MEDIUM,
-    "set_clipboard": RiskLevel.MEDIUM,
-    "read_focused_app_text": RiskLevel.MEDIUM,
     "manage_mcp": RiskLevel.MEDIUM,
     "manage_skill": RiskLevel.MEDIUM,
-    "focus_monitor": RiskLevel.LOW,
     "annotate_document": RiskLevel.LOW,
-    "move_window_to_monitor": RiskLevel.MEDIUM,
     "android_tap": RiskLevel.MEDIUM,
     "android_input_text": RiskLevel.MEDIUM,
     "android_semantic": RiskLevel.MEDIUM,
     "app_task": RiskLevel.MEDIUM,
     "delegate_subagents": RiskLevel.MEDIUM,
     "android_keyevent": RiskLevel.MEDIUM,
-    "open_url": RiskLevel.LOW,
     "translate_text": RiskLevel.LOW,
     "translate_screen": RiskLevel.LOW,
     "analyze_image": RiskLevel.LOW,
@@ -136,13 +103,8 @@ TOOL_RISK: dict[str, RiskLevel] = {
 }
 
 SIDE_EFFECT_TOOLS = {
-    "open_app", "desktop_ui_action",
-    "open_url", "focus_window", "close_window", "toggle_fullscreen",
-    "focus_monitor", "move_window_to_monitor",
-    "type_text", "press_key", "key_combo", "desktop_move", "desktop_click",
-    "read_focused_app_text",
-    "set_clipboard", "set_default_audio_device",
-    "set_audio_volume", "create_document", "office_get_status", "office_get_context",
+    *(name for name, tool in DESKTOP_TOOLS.items() if tool.side_effect),
+    "create_document", "office_get_status", "office_get_context",
     "office_insert_text", "office_insert_table", "office_format_selection",
     "office_insert_image", "office_edit_selected_image", "manage_mcp", "manage_skill",
     "run_shell", "android_tap", "android_find_and_tap",
@@ -158,7 +120,7 @@ DEFAULT_PERMISSIONS = {
     "allow_windows": True, "allow_launch": True, "allow_input": True,
     "allow_clipboard": True, "allow_audio": True, "allow_android": True,
     "allow_documents": True, "allow_web": True, "allow_config": True,
-"allow_shell": False, "allow_skills": True,
+    "allow_shell": False, "allow_skills": True,
     "allow_translate": True, "allow_transfer": True,
 }
 
@@ -225,8 +187,10 @@ class PermissionPolicy:
             backend = (arguments or {}).get("backend", "auto")
             if backend not in task_backends(cc):
                 return PermissionDecision(False, "应用后端未获授权，请显式选择可用后端", risk, False, "")
-        if capability_name == "desktop_ui_action" and cc.get("allow_windows") is False:
-            return PermissionDecision(False, "权限 allow_windows 已关闭", risk, False, "allow_windows")
+        if capability_name in DESKTOP_TOOLS:
+            denied = denied_permission(capability_name, cc, arguments)
+            if denied:
+                return PermissionDecision(False, f"权限 {denied} 已关闭", risk, False, denied)
         if permission:
             allowed = cc.get(permission, DEFAULT_PERMISSIONS.get(permission, True)) is not False
             if not allowed:
@@ -399,7 +363,7 @@ class CapabilityRegistry:
                     risk=TOOL_RISK.get(tool_name, RiskLevel.LOW),
                     side_effect=side_effect,
                     # UI observations mint one-shot, revision-bound snapshot IDs.
-                    idempotent=not side_effect and tool_name != "desktop_ui_tree",
+                    idempotent=not side_effect and tool_name != TREE,
                     tags=list(function.get("tags") or [])
                     or (["mcp"] if tool_name.startswith("mcp__") else []),
                     timeout_seconds=TOOL_TIMEOUTS.get(tool_name, 0.0),

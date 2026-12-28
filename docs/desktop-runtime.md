@@ -1,6 +1,6 @@
 # Clavis 桌面操作
 
-本次改造以 Linux 和 Quickshell 为目标，参考 [Freefall](https://github.com/walidboulanouar/freefall) 和 [Open Skydive](https://github.com/Anil-matcha/open-skydive) 的桌面客户端与决策层分工。Clavis 继续使用 AIF 的工具目录、策略、审批、资源锁和操作日志。桌面适配器不调用模型。模型只能从控件声明的动作中选择，不能提交 QML 表达式或属性路径。
+桌面运行时以 Linux 和 Quickshell 为目标，参考 [Freefall](https://github.com/walidboulanouar/freefall) 和 [Open Skydive](https://github.com/Anil-matcha/open-skydive) 的桌面客户端与决策层分工。Clavis 继续使用 AIF 的工具目录、策略、审批、资源锁和操作日志。桌面适配器不调用模型。模型只能从控件声明的动作中选择，不能提交 QML 表达式或属性路径。
 
 ## 使用
 
@@ -42,10 +42,8 @@
 ## 维护和测试
 
 - `aif/desktop/protocol.py` 定义适配器接口和树校验。`qtquick.py` 与 `atspi.py` 处理平台通信。`runtime.py` 管理快照、操作和回读。
-- `tools.py` 同时提供工具声明和运行时校验。`system.py` 统一处理系统操作。`applications.py`、`targets.py` 和 `selection.py` 分别处理应用索引、目标选择和文本读取。
+- `tools.py` 集中定义桌面工具的参数、权限、风险、副作用和互斥资源。`system.py` 在分发前校验权限和参数。`applications.py`、`targets.py` 和 `selection.py` 分别处理应用索引、目标选择和文本读取。
 - `operator.py` 管理原有多步桌面任务。显式控件树请求进入代理工具循环，避免被“列窗口”或输入快捷路径截走。传统视觉定位仍可独立使用，控件操作失败不会自动降级为坐标点击。
 - `python3 -m pip install -e '.[qt-test]'` 安装 Python 测试依赖。另需 Qt Quick Controls 和 Qt Test。执行 `bash scripts/check-desktop.sh`。若 Qt 工具不在 PATH，可设置 `QMLTESTRUNNER` 指向可执行文件。全量检查使用 `CLAVIS_TEST_QT=1 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software bash scripts/check.sh`。
 
-本次基线为 `8a8286f`。在相同的隔离环境中，原版 972 项与改版 1051 项均有 9 项失败、3 项报错、2 项跳过。未通过的用例名称相同，涉及 Bubblewrap、MCP 子进程、Unix 套接字和缺少 adb 的设备枚举。新增的 79 项 Python 测试全部通过。Qt 6.11.2 软件渲染下另外通过 9 项 QML 功能测试及初始化、清理。300 节点在 25 次预热后采样中的耗时中位数为 10 毫秒，P95 为 19 毫秒，包含进程内 JSON 往返。
-
-测试运行了真实 Qt Quick 控件。Python 联调用进程内转发替代 qs 子进程。无障碍代理和系统操作使用模拟对象。当前环境没有可用的 Quickshell、Niri 和 AT-SPI 桌面会话，因此这些数字不代表真实 IPC 耗时或整机响应时间。
+桌面专项使用真实 Qt Quick 控件和软件渲染。Python 联调在进程内转发请求，无障碍和系统接口使用模拟对象。验证实际 IPC 与硬件时，请在目标桌面会话中按 [Qt Quick 接入示例](qtquick-bridge.md) 复测，并确认关闭授权后写操作被拒绝。

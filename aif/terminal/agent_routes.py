@@ -162,7 +162,7 @@ def actions_suggest(deps: AgentRouteDependencies, body: dict) -> tuple[int, dict
         window = ({"app_id": app_id, "title": str(context.get("label") or "")}
                   if app_id else deps.focused_window(config))
         identity = deps.resolve_app(window, deps.installed_apps())
-        perception = deps.application().perception_for_window(window)
+        perception = deps.application().perception_for_window(window, identity=identity)
         context["app_functions"] = perception.functions
         context["app_key"] = identity.key
     result = deps.suggest_actions(context)

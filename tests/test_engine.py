@@ -1,9 +1,10 @@
 import json
 import tempfile
+import threading
 import unittest
 
 from aif.capability import CapabilityRegistry, PermissionPolicy
-from aif.cognitive.base import ModelReply, ProviderCapabilities, ToolCall
+from aif.cognitive.base import ModelReply, ProviderCapabilities, ProviderError, ToolCall
 from aif.cognitive.engine import CognitiveEngine, TurnRequest
 from aif.cognitive.router import ModelRouter
 from aif.device import DeviceFabric
@@ -99,6 +100,125 @@ class EngineTests(unittest.TestCase):
             reply_files=lambda text, artifacts: [],
         )
         return engine, calls
+
+    def test_approval_resume_keeps_catalog_and_depth_after_restart(self):
+        config = {"computer_control": {"enabled": True, "allow_shell": True}}
+        engine, initial_calls = self.make_engine(config, FakeProvider("run_shell", {"command": "true"}))
+        turn = engine.handle_turn(TurnRequest(
+            message="请处理资料", session_id="s",
+            options={"tool_allowlist": {"run_shell", "delegate_subagents", "tool_search"},
+                     "tool_denylist": ["tool_search"], "max_agent_depth": 0,
+                     "stream_callback": lambda event: None}))
+        self.assertEqual(turn.task.status, TaskStatus.WAITING_CONFIRMATION)
+        self.assertFalse(initial_calls)
+        self.assertNotIn("stream_callback", self.store.get_task(turn.task.task_id)["meta"])
+
+        class Followup(FakeProvider):
+            def complete(self, request):
+                self.requests.append(request)
+                if len(self.requests) == 1:
+                    return ModelReply(tool_calls=[
+                        ToolCall("new", "echo", {}), ToolCall("child", "delegate_subagents", {})])
+                return ModelReply(text="done")
+
+        provider = Followup()
+        fresh, calls = self.make_engine(config, provider)
+        specs = fresh.specs_provider
+        fresh.specs_provider = lambda cfg, sid: specs(cfg, sid) + [
+            {"type": "function", "function": {"name": "delegate_subagents", "parameters": {}}}]
+        fresh.resume_task(turn.task.task_id, approval_id=turn.task.meta["approval"]["id"])
+        self.assertEqual(calls, [("run_shell", {"command": "true"})])
+        self.assertEqual({item["function"]["name"] for item in provider.requests[0].tools},
+                         {"run_shell", "delegate_subagents"})
+        receipts = {item["tool_call_id"]: json.loads(item["content"])
+                    for item in provider.requests[1].messages if item.get("role") == "tool"}
+        self.assertEqual(receipts["child"]["status"], "depth_exceeded")
+        self.assertEqual(receipts["new"]["status"], "not_executed")
+
+    def test_streamed_tools_use_the_same_lifecycle_for_plans_and_model_calls(self):
+        from aif.platform_tools import emit_tool_output
+
+        engine, _ = self.make_engine()
+
+        def execute(name, arguments, cfg, sid):
+            emit_tool_output("progress")
+            return {"ok": True, "output": {"name": name}}
+
+        engine.tool_executor = execute
+        for message, key in (("把音量调到 30%", "node_id"), ("你好", "id")):
+            with self.subTest(message=message):
+                events = []
+                engine.handle_turn(TurnRequest(message=message, session_id=key,
+                                               options={"stream_callback": events.append}))
+                self.assertEqual([item["type"] for item in events],
+                                 ["tool_start", "tool_output", "tool_result"])
+                self.assertTrue(events[0][key])
+                self.assertEqual({item[key] for item in events}, {events[0][key]})
+                self.assertEqual(events[1]["text"], "progress")
+
+    def test_image_rejection_retries_only_with_text(self):
+        class TextOnly(FakeProvider):
+            def complete(self, request):
+                self.requests.append(request)
+                if "image_url" in str(request.messages):
+                    raise ProviderError("image input unsupported", status=415)
+                return ModelReply(text="text only")
+
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                provider = TextOnly()
+                engine, _ = self.make_engine(provider=provider)
+                engine.user_content_builder = lambda message, *_: [
+                    {"type": "text", "text": message}, {"type": "image_url", "image_url": "sample"}]
+                result = engine.handle_turn(TurnRequest(
+                    message="分析附件", session_id=str(streaming),
+                    options={"stream_callback": lambda event: None} if streaming else {}))
+                self.assertEqual(result.reply, "text only")
+                self.assertEqual(len(provider.requests), 2)
+                self.assertIn("image_url", str(provider.requests[0].messages))
+                self.assertNotIn("image_url", str(provider.requests[1].messages))
+                self.assertIn("分析附件", str(provider.requests[1].messages))
+
+    def test_cancellation_before_first_output_blocks_provider_fallback(self):
+        class Interrupted(FakeProvider):
+            def abort(self, request):
+                self.calls += 1
+                request.options["cancellation"].set()
+                raise ProviderError("cancelled", retryable=True)
+
+            complete = stream = abort
+
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                primary, backup = Interrupted(), FakeProvider()
+                engine, calls = self.make_engine(provider=primary)
+                engine.router.add("backup", backup)
+                options = {"cancellation": threading.Event(), "realtime": True}
+                if streaming:
+                    options["stream_callback"] = lambda event: None
+                result = engine.handle_turn(TurnRequest(
+                    message="你好", session_id=str(streaming), options=options))
+                self.assertEqual(result.task.status, TaskStatus.CANCELLED)
+                self.assertEqual(primary.calls, 1)
+                self.assertEqual(backup.calls, 0)
+                self.assertEqual(engine.router.health()["fake"]["failures"], 0)
+                self.assertFalse(calls)
+
+    def test_stream_error_after_partial_delivery_never_retries(self):
+        class Interrupted(FakeProvider):
+            def stream(self, request):
+                self.requests.append(request)
+                yield {"type": "delta", "text": "partial"}
+                raise ProviderError("interrupted", status=400)
+
+        provider = Interrupted()
+        engine, calls = self.make_engine(provider=provider)
+        engine.user_content_builder = lambda *_: [{"type": "image_url", "image_url": "sample"}]
+        result = engine.handle_turn(TurnRequest(
+            message="分析附件", session_id="s", options={"stream_callback": lambda event: None}))
+        self.assertEqual(result.task.status, TaskStatus.FAILED)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertFalse(calls)
 
     def test_cognitive_loop_executes_tools(self):
         engine, calls = self.make_engine()

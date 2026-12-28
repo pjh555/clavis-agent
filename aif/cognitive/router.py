@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Callable, Iterable
+from typing import Callable
 
 from .base import ModelProvider, ModelReply, ModelRequest, ProviderError
 
@@ -56,16 +57,24 @@ class ModelRouter:
     def get(self, name: str = "") -> ModelProvider | None:
         return self.providers.get(name or self.default)
 
-    def _record_failure(self, name: str, error: ProviderError) -> None:
+    @staticmethod
+    def _check_cancelled(request: ModelRequest) -> None:
+        signal = request.options.get("cancellation")
+        if isinstance(signal, threading.Event) and signal.is_set():
+            raise ProviderError("turn cancelled")
+
+    def _record_failure(self, name: str, error: Exception, request: ModelRequest) -> ProviderError:
+        # User interruption must not trigger fallback or penalize provider health.
+        self._check_cancelled(request)
+        if not isinstance(error, ProviderError):
+            error = ProviderError(str(error), retryable=True)
         health = self._health.setdefault(name, ProviderHealth())
         health.last_error = str(error)[:300]
-        retryable = bool(getattr(error, "retryable", False))
-        status = int(getattr(error, "status", 0) or 0)
-        if not (retryable or status == 429 or status >= 500 or status == 0):
-            return
-        health.failures += 1
-        if health.failures >= max(1, int(self.failure_threshold)):
-            health.cooldown_until = self.clock() + max(1.0, self.cooldown_seconds)
+        if error.retryable or error.status in (0, 429) or error.status >= 500:
+            health.failures += 1
+            if health.failures >= max(1, int(self.failure_threshold)):
+                health.cooldown_until = self.clock() + max(1.0, self.cooldown_seconds)
+        return error
 
     def _record_success(self, name: str) -> None:
         self._health[name] = ProviderHealth()
@@ -106,8 +115,7 @@ class ModelRouter:
         self._bound[key] = bound
         return bound
 
-    def complete(self, request: ModelRequest, *, prefer: str = "",
-                 model: str = "") -> ModelReply:
+    def _candidates(self, request: ModelRequest, prefer: str, model: str):
         model = str(model or request.model or "").strip()
         order = list(self.order)
         if prefer and prefer in self.providers:
@@ -117,70 +125,56 @@ class ModelRouter:
                  if self._health.get(name, ProviderHealth()).cooldown_until <= now]
         # If every provider is cooling down, make one last attempt instead of
         # failing the turn deterministically.
-        candidates = ready or order
-        errors: list[str] = []
-        for name in candidates:
+        for name in ready or order:
+            self._check_cancelled(request)
             provider = self._provider_for(name, model)
-            if provider is None:
-                continue
+            if provider is not None:
+                yield name, provider, replace(request, model=model) if model else request
+
+    @staticmethod
+    def _failure(errors: list[tuple[str, ProviderError]]) -> ProviderError:
+        # A single rejection can be handled by the caller (e.g. text-only
+        # retry). Do not infer one provider's status from mixed failures.
+        message = "；".join(f"{name}: {error}" for name, error in errors)
+        return ProviderError(message or "没有可用的模型供应商",
+                             status=errors[0][1].status if len(errors) == 1 else 0)
+
+    def complete(self, request: ModelRequest, *, prefer: str = "",
+                 model: str = "") -> ModelReply:
+        errors = []
+        for name, provider, bound in self._candidates(request, prefer, model):
             try:
-                reply = provider.complete(
-                    replace(request, model=model) if model else request)
+                reply = provider.complete(bound)
+            except Exception as exc:
+                error = self._record_failure(name, exc, request)
+                errors.append((name, error))
+            else:
                 self._record_success(name)
                 return reply
-            except ProviderError as error:
-                self._record_failure(name, error)
-                errors.append(f"{name}: {error}")
-                continue
-            except Exception as error:
-                self._record_failure(
-                    name, ProviderError(str(error), retryable=True))
-                errors.append(f"{name}: {error}")
-                continue
-        raise ProviderError("；".join(errors) or "没有可用的模型供应商")
+        raise self._failure(errors)
 
     def stream(self, request: ModelRequest, *, prefer: str = "",
                model: str = ""):
         """Yield provider stream events, falling back before the first delta."""
-        model = str(model or request.model or "").strip()
-        order = list(self.order)
-        if prefer and prefer in self.providers:
-            order = [prefer] + [name for name in order if name != prefer]
-        now = self.clock()
-        ready = [name for name in order
-                 if self._health.get(name, ProviderHealth()).cooldown_until <= now]
-        candidates = ready or order
-        errors: list[str] = []
-        for name in candidates:
-            provider = self._provider_for(name, model)
-            if provider is None:
-                continue
+        errors = []
+        for name, provider, bound in self._candidates(request, prefer, model):
             emitted = False
-            bound_request = replace(request, model=model) if model else request
             try:
                 streamer = getattr(provider, "stream", None)
-                events = (streamer(bound_request) if callable(streamer)
-                          else ({"type": "done",
-                                 "reply": provider.complete(bound_request)},))
+                events = (streamer(bound) if callable(streamer)
+                          else ({"type": "done", "reply": provider.complete(bound)},))
                 for event in events:
                     emitted = True
                     yield event
+            except Exception as exc:
+                error = self._record_failure(name, exc, request)
+                if emitted:
+                    raise error
+                errors.append((name, error))
+            else:
                 self._record_success(name)
                 return
-            except ProviderError as error:
-                self._record_failure(name, error)
-                errors.append(f"{name}: {error}")
-                if emitted:
-                    raise
-                continue
-            except Exception as error:
-                self._record_failure(
-                    name, ProviderError(str(error), retryable=True))
-                errors.append(f"{name}: {error}")
-                if emitted:
-                    raise ProviderError(str(error), retryable=True) from error
-                continue
-        raise ProviderError("；".join(errors) or "没有可用的模型供应商")
+        raise self._failure(errors)
 
     def capabilities(self) -> dict:
         return {name: provider.capabilities().to_dict()

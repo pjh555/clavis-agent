@@ -4,23 +4,13 @@ Falls back to OCR when the configured model has no vision capability, so the
 same action still returns useful text for screenshots and documents.
 """
 import base64
-import re
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from ..cognitive.base import ModelRequest
-
-
-def _clean_ocr(text: str) -> str:
-    value = str(text or "")
-    value = re.sub(r"<[｜|]ref[｜|]>.*?<[｜|]/ref[｜|]>", " ", value)
-    value = re.sub(r"<[｜|]box[｜|]>.*?<[｜|]/box[｜|]>", " ", value)
-    value = re.sub(r"<[｜|][^｜|]*[｜|]>|\[\[[^\]]*\]\]", " ", value)
-    value = re.sub(r"[ \t]+", " ", value)
-    value = re.sub(r"\n\s*\n+", "\n\n", value)
-    return value.strip()
+from .files import clean_ocr_text
 
 
 @dataclass
@@ -70,8 +60,9 @@ class ImageAnalysisService:
                     for page in pages).strip()
             if not joined.strip():
                 return {"ok": False, "error": "当前模型不支持视觉，图片中没有可识别文字"}
-            return {"ok": True, "text": _clean_ocr(joined), "engine": "ocr",
-                    "vision": False, "ocr_text": _clean_ocr(joined)}
+            text = clean_ocr_text(joined)
+            return {"ok": True, "text": text, "engine": "ocr",
+                    "vision": False, "ocr_text": text}
         encoded = base64.b64encode(file.read_bytes()).decode("ascii")
         try:
             reply = provider.complete(ModelRequest(
@@ -95,7 +86,7 @@ class ImageAnalysisService:
                             str(page.get("text") if isinstance(page, dict) else page or "")
                             for page in pages).strip()
                     if joined.strip():
-                        return {"ok": True, "text": _clean_ocr(joined), "engine": "ocr",
+                        return {"ok": True, "text": clean_ocr_text(joined), "engine": "ocr",
                                 "vision": False, "ocr_text": joined.strip(),
                                 "vision_error": str(error)[:200]}
                 except Exception:
@@ -111,7 +102,7 @@ class ImageAnalysisService:
                         str(page.get("text") if isinstance(page, dict) else page or "")
                         for page in pages).strip()
                 if joined.strip():
-                    return {"ok": True, "text": _clean_ocr(joined), "engine": "ocr",
+                    return {"ok": True, "text": clean_ocr_text(joined), "engine": "ocr",
                             "vision": False, "ocr_text": joined.strip()}
             except Exception:
                 pass

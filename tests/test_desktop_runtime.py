@@ -154,16 +154,16 @@ class TransportTests(unittest.TestCase):
 
 
 class DaemonTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    def setUp(self):
         path = Path(__file__).resolve().parents[1] / "clavis-agentd.py"
         loader = importlib.util.spec_from_file_location("_desktop_agentd", path)
-        cls.daemon = importlib.util.module_from_spec(loader)
-        loader.loader.exec_module(cls.daemon)
+        self.daemon = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(self.daemon)
 
-    def setUp(self):
+        self.addCleanup(self.daemon._AGENT_RUNTIME.close)
         self.backend = Buttons()
-        self.daemon._DESKTOP_RUNTIME = DesktopRuntime({"qtquick": self.backend})
+        self.daemon._AGENT_RUNTIME.register(
+            "desktop", lambda: DesktopRuntime({"qtquick": self.backend}))
         self.config = {"computer_control": {}, "mcp": {"enabled": False}}
         self.registry = CapabilityRegistry(PermissionPolicy(lambda: self.config))
         self.registry.sync_tool_specs(

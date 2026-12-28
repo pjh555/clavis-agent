@@ -35,8 +35,8 @@ from ..user_model import UserModel
 from ..surfaces.action_grammar import parse_intent
 from ..surfaces.action_loop import Step, run as run_action_loop
 from ..surfaces.plan_builder import build_plan
-from ..surfaces.app_perception import perceive_app
-from ..surfaces.apps import resolve_app
+from ..surfaces.app_perception import AppPerception, perceive_app
+from ..surfaces.apps import AppIdentity, resolve_app
 from ..surfaces.grounding import build_grounding
 from ..interaction import InteractionRuntime
 from ..interaction.bus import DurableEventBus
@@ -294,10 +294,23 @@ class Application:
         """Public adapter-facing voice phrase API."""
         return self._voice_phrase(app, actions, context=context, fast=fast)
 
-    def perception_for_window(self, window: dict, *, fast: bool = False) -> dict:
-        """Public adapter-facing app perception API."""
-        identity = resolve_app(window, self.perception.installed_apps())
-        return self._perception(window, identity, fast=fast)
+    def perception_for_window(self, window: dict, *, fast: bool = False,
+                              identity: AppIdentity | None = None) -> AppPerception:
+        """Reuse the caller's resolved identity when observing the same window."""
+        if identity is None:
+            identity = resolve_app(window, self.perception.installed_apps())
+        affordances = []
+        a11y = self.perception.a11y()
+        if a11y.get("ok"):
+            affordances = [str(node.get("name") or "") for node in a11y.get("nodes", [])
+                           if node.get("name")][:12]
+        return perceive_app(
+            identity, affordances=affordances,
+            ocr_text="" if fast else self._situation(window).get("ocr", ""),
+            desktop_metadata=str(identity.description or ""),
+            model_fn=None if fast else lambda prompt: self._complete_json(
+                prompt, max_tokens=220, temperature=0.2, surface="app-perception"),
+            now=self.clock())
 
     def grounding(self, query: str) -> dict:
         """Public adapter-facing grounding API (local + web + vector recall)."""
@@ -318,12 +331,13 @@ class Application:
                    operation_scope: str = "") -> dict | None:
         """Structured intent -> plan -> tool execution, without agentd logic."""
         window = window if isinstance(window, dict) else self.perception.focused_window()
-        identity = resolve_app(window, self.perception.installed_apps())
+        apps = self.perception.installed_apps()
+        identity = resolve_app(window, apps)
         intent = parse_intent(message, app_name=identity.name,
                               app_category=identity.category,
                               installed_names=tuple(
                                   str(item.get("name") or "")
-                                  for item in self.perception.installed_apps()[:120]))
+                                  for item in apps[:120]))
         if not intent:
             return None
         plan = build_plan(intent, identity)
@@ -465,20 +479,6 @@ class Application:
             summary += "；屏幕文字：" + ocr.replace("\n", " ")[:300]
         return {"summary": summary[:900], "ocr": ocr[:600], "media": media}
 
-    def _perception(self, window: dict, identity, *, fast: bool):
-        affordances = []
-        a11y = self.perception.a11y()
-        if a11y.get("ok"):
-            affordances = [str(node.get("name") or "") for node in a11y.get("nodes", [])
-                           if node.get("name")][:12]
-        return perceive_app(
-            identity, affordances=affordances,
-            ocr_text="" if fast else self._situation(window).get("ocr", ""),
-            desktop_metadata=str(identity.description or ""),
-            model_fn=None if fast else lambda prompt: self._complete_json(
-                prompt, max_tokens=220, temperature=0.2, surface="app-perception"),
-            now=self.clock())
-
     # ------------------------------------------------------------------
     # Observers
     # ------------------------------------------------------------------
@@ -559,7 +559,7 @@ class Application:
         window = payload.get("window") or {}
         identity = resolve_app(window, self.perception.installed_apps())
         deep = triage.mode == "full"
-        perception = self._perception(window, identity, fast=not deep)
+        perception = self.perception_for_window(window, identity=identity, fast=not deep)
         grounding = self._grounding(
             " ".join(filter(None, (identity.name, str(window.get("title") or "")[:40],
                                    " ".join((perception.functions or [])[:2]))))) if deep else None

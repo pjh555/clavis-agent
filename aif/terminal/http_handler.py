@@ -146,31 +146,12 @@ def make_http_handler(deps: HttpHandlerDependencies) -> type[BaseHTTPRequestHand
                 return
             self._headers(204)
 
-        def do_DELETE(self):
-            if self._reject_unauthorized():
+        def _handle_route(self):
+            if self._reject_unauthorized() or self._reject_untrusted_origin():
                 return
-            if self._reject_untrusted_origin():
-                return
-            if self._dispatch_route():
-                return
-            self._json(404, {"error": "not found"})
+            if not self._dispatch_route():
+                self._json(404, {"error": "not found"})
 
-        def do_GET(self):
-            if self._reject_unauthorized():
-                return
-            if self._reject_untrusted_origin():
-                return
-            if self._dispatch_route():
-                return
-            self._json(404, {"error": "not found"})
-
-        def do_POST(self):
-            if self._reject_unauthorized():
-                return
-            if self._reject_untrusted_origin():
-                return
-            if self._dispatch_route():
-                return
-            self._json(404, {"error": "not found"})
+        do_GET = do_POST = do_DELETE = _handle_route
 
     return Handler

@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aif.terminal.contracts import QML_FIELDS, SCHEMAS, validate_response
 from aif.terminal.http_router import json_response
@@ -36,6 +36,82 @@ def _load_daemon():
 
 
 class HttpContractTests(unittest.TestCase):
+    def test_service_ownership_is_lazy_and_shared_between_consumers(self):
+        daemon = _load_daemon()
+        runtime = daemon._AGENT_RUNTIME
+        self.addCleanup(runtime.close)
+        daemon.build_api_router()
+        self.assertIsNone(runtime.peek("voice"))
+        self.assertIsNone(runtime.peek("mcp"))
+        tools = daemon._tool_services()
+        catalog = daemon._tool_catalog_services()
+        self.assertIs(daemon._tool_services(), tools)
+        self.assertIs(daemon._tool_catalog_services(), catalog)
+        self.assertIs(tools.desktop, daemon._desktop_runtime())
+        self.assertIs(tools.mcp_call.__self__, runtime.peek("mcp"))
+        self.assertIs(catalog.mcp_all_tools.__self__, runtime.peek("mcp"))
+        self.assertIsNone(runtime.peek("android"))
+        self.assertIsNone(runtime.peek("artifacts"))
+        daemon._caption_service()
+        self.assertTrue(daemon._stop_daemon_workers())
+        self.assertIsNone(runtime.peek("voice"))
+
+    def test_planning_receives_actual_android_nodes(self):
+        daemon = _load_daemon()
+        perception = daemon._TerminalPerception()
+        daemon.android_operator_services = Mock()
+        daemon.load_config = Mock(return_value={})
+        node = {"text": "Apply", "clickable": True}
+        with patch.object(daemon._android_ops, "_android_ui_nodes",
+                          side_effect=[({"nodes": [node, None]}, {"ok": True}),
+                                       (None, {"ok": False})]):
+            self.assertEqual(perception.android_nodes(), [node])
+            self.assertEqual(perception.android_nodes(), [])
+
+    def test_environment_samples_once_and_respects_revocation(self):
+        daemon = _load_daemon()
+        focused = {"id": 8, "title": "Snapshot 8", "is_focused": True, "app_id": "foo"}
+        daemon._niri_json = Mock(return_value={"ok": True, "output": json.dumps([focused])})
+        daemon._audio_devices = Mock(return_value={"sinks": []})
+        daemon.installed_apps = Mock(return_value=[])
+        daemon.activity_recorder = Mock()
+        daemon.activity_recorder().summary.return_value = {}
+        daemon.knowledge = Mock()
+        daemon.knowledge().profile.return_value = {}
+        daemon.application = Mock()
+        daemon.application().perception_for_window.return_value.functions = []
+        daemon.android_operator_services = Mock()
+        daemon.android_operator_services().android_serial.return_value = ""
+        cfg = {"computer_control": {}}
+        snapshot = daemon._environment_snapshot(cfg)
+        self.assertEqual(snapshot["active_window"], "Snapshot 8")
+        self.assertIn("Snapshot 8", snapshot["prompt"])
+        self.assertEqual(daemon._environment_snapshot(cfg), snapshot)
+        cfg["computer_control"]["enabled"] = False
+        revoked = daemon._environment_snapshot(cfg)
+        self.assertNotIn("Snapshot 8", revoked["prompt"])
+        self.assertFalse(revoked["windows"])
+        self.assertFalse(revoked["active_app"])
+        daemon._niri_json.assert_called_once()
+        daemon._audio_devices.assert_called_once()
+        daemon.installed_apps.assert_called_once()
+        daemon.android_operator_services().android_serial.assert_called_once()
+
+    def test_shutdown_sees_instances_created_by_http_routes(self):
+        daemon = _load_daemon()
+        voice = Mock(spec=["wake_state", "stop_and_wait"])
+        mcp = Mock(spec=["tools_payload", "close"])
+        voice.wake_state = {"active": False}
+        mcp.tools_payload.return_value = []
+        daemon._AGENT_RUNTIME.register("voice", lambda: voice)
+        daemon._AGENT_RUNTIME.register("mcp", lambda: mcp)
+        router = daemon.build_api_router()
+        self.assertEqual(router.dispatch("GET", "/v1/wake/state", {}, dict).status, 200)
+        self.assertEqual(router.dispatch("GET", "/v1/mcp/tools", {}, dict).status, 200)
+        self.assertTrue(daemon._finish_daemon_shutdown(Mock()))
+        voice.stop_and_wait.assert_called_once()
+        mcp.close.assert_called_once()
+
     def test_companion_execute_rejects_client_tool_parameters(self):
         daemon = _load_daemon()
         core = Mock()
@@ -176,6 +252,8 @@ class HttpContractTests(unittest.TestCase):
 
         agentd._health_payload = lambda: {"ok": True, "diagnostics": "authorized"}
         router = agentd.build_api_router()
+        for method in ("GET", "POST", "DELETE"):
+            router.add(method, "/verb", lambda request: json_response({"method": request.method}))
         server = agentd.AgentHttpServer(("127.0.0.1", 0), agentd.Handler,
                                         router=router)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -183,6 +261,16 @@ class HttpContractTests(unittest.TestCase):
         try:
             connection = http.client.HTTPConnection(
                 "127.0.0.1", server.server_address[1], timeout=5)
+            for method in ("GET", "POST", "DELETE"):
+                with self.subTest(method=method):
+                    connection.request(method, "/verb")
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 401)
+                    connection.request(method, "/verb", headers={"Authorization": "Bearer test-token"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read())["method"], method)
             connection.request("GET", "/health")
             response = connection.getresponse()
             self.assertEqual(response.status, 200)

@@ -31,13 +31,6 @@ class DirectOutcome:
                    for node in self.run.plan.nodes)
 
 
-def _step_output(step: ActionStep) -> Any:
-    value = step.result
-    if isinstance(value, Mapping):
-        return value.get("output")
-    return value
-
-
 def _journaled(step: ActionStep) -> bool:
     marker = step.result.get("execution") if isinstance(step.result, Mapping) else None
     return isinstance(marker, Mapping) and marker.get("journaled") is True

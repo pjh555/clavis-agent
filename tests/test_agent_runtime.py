@@ -8,6 +8,38 @@ from aif.terminal.runtime import AgentRuntime
 
 
 class AgentRuntimeTests(unittest.TestCase):
+    def test_accessor_uses_the_registered_instance_and_close_barrier(self):
+        runtime = AgentRuntime()
+        provider = runtime.register("test", object)
+        self.assertIsNone(runtime.peek("test"))
+        self.assertIs(provider(), runtime.get("test"))
+        runtime.close()
+        with self.assertRaises(RuntimeError):
+            provider()
+
+    def test_cycle_is_rejected_and_failed_build_can_be_replaced(self):
+        runtime = AgentRuntime()
+        first = runtime.register("first", lambda: runtime.get("second"))
+        runtime.register("second", first)
+        with self.assertRaisesRegex(RuntimeError, "circular"):
+            first()
+        runtime.register("second", lambda: "ready")
+        self.assertEqual(first(), "ready")
+
+    def test_close_skips_only_explicitly_drained_services(self):
+        closed = []
+
+        class Device:
+            def close(self):
+                closed.append(self)
+
+        runtime = AgentRuntime()
+        voice = runtime.register("voice", Device)()
+        radio = runtime.register("radio", Device)()
+        voice.close()
+        runtime.close(drained={"voice"})
+        self.assertEqual(closed, [voice, radio])
+
     def test_lazy_singleton(self):
         calls = []
         runtime = AgentRuntime()

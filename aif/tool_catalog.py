@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .desktop.targets import task_backends
-from .desktop.tools import register_tree_tools
+from .desktop.tools import register_desktop_tools
 from .platform_tools import EARLY_TOOL_HANDLERS, TOOL_HANDLERS
 
 
@@ -37,15 +37,6 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
             return
         specs.append({"type": "function", "function": {"name": name, "description": description,
                                                          "parameters": parameters}})
-
-    if cc.get("allow_launch", True):
-        add("list_installed_apps", "List or search applications installed in the user's desktop environment. "
-            "Use this before opening an app when the user mentions an application by name; installed apps may "
-            "not have an open window yet.",
-            {"type": "object", "properties": {"query": {"type": "string",
-                                                        "description": "Optional name/id substring, e.g. QQ音乐"},
-                                              "limit": {"type": "integer", "description": "Maximum results"}},
-             "additionalProperties": False})
 
     if cc.get("allow_android", True):
         add("android_list_apps", "List Android/Droidloom applications and their package/component names.",
@@ -104,45 +95,7 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
                 "max_steps": {"type": "integer", "minimum": 1, "maximum": 12}},
              "required": ["goal"] if "auto" in backends else ["goal", "backend"], "additionalProperties": False})
 
-    register_tree_tools(add, cc)
-    if cc.get("allow_windows", True):
-        add("list_windows", "List open Niri windows with id, title, app_id, focused state and pid when available. "
-            "Use pid:<pid> to inspect a specific application with desktop_ui_tree. "
-            "Call this before focusing or closing a window.",
-            {"type": "object", "properties": {}, "additionalProperties": False})
-        add("list_monitors", "List connected monitors/outputs with name, size and focused state. "
-            "Use this before moving a window to another screen.",
-            {"type": "object", "properties": {}, "additionalProperties": False})
-        add("focus_monitor", "Focus a monitor by direction (left/right/up/down/next/previous) or by name.",
-            {"type": "object", "properties": {
-                "direction": {"type": "string", "enum": ["left", "right", "up", "down", "next", "previous"]},
-                "name": {"type": "string", "description": "Monitor/output name from list_monitors"}},
-             "additionalProperties": False})
-        add("move_window_to_monitor", "Move the focused window to another monitor by direction or name.",
-            {"type": "object", "properties": {
-                "direction": {"type": "string", "enum": ["left", "right", "up", "down", "next", "previous"]},
-                "name": {"type": "string", "description": "Monitor/output name from list_monitors"}},
-             "additionalProperties": False})
-        add("focus_window", "Focus an open Niri window by id, title, or app query.",
-            {"type": "object", "properties": {
-                "id": {"type": "integer", "description": "Niri window id"},
-                "title": {"type": "string", "description": "Window title or app name to locate"},
-                "query": {"type": "string", "description": "Alias of title"}},
-             "additionalProperties": False})
-        add("close_window", "Close an open Niri window by its numeric id.",
-            {"type": "object", "properties": {"id": {"type": "integer", "description": "Niri window id"}},
-             "required": ["id"], "additionalProperties": False})
-        add("toggle_fullscreen", "Toggle fullscreen for an open Niri window by its numeric id.",
-            {"type": "object", "properties": {"id": {"type": "integer", "description": "Niri window id"}},
-             "required": ["id"], "additionalProperties": False})
-
-    if cc.get("allow_launch", True):
-        add("open_app", "Launch one installed application by exact desktop ID or name from list_installed_apps.",
-            {"type": "object", "properties": {"app_id": {"type": "string", "minLength": 1}},
-             "required": ["app_id"], "additionalProperties": False})
-        add("open_url", "Open a URL in the user's default browser.",
-            {"type": "object", "properties": {"url": {"type": "string", "description": "http(s) URL"}},
-             "required": ["url"], "additionalProperties": False})
+    register_desktop_tools(add, cc)
 
     if cc.get("allow_documents", True):
         add("create_document", "Create a Word (.docx), PowerPoint (.pptx), PDF or web page (.html) "
@@ -352,62 +305,6 @@ def tool_specs(services: ToolCatalogServices, config: dict, session_id: str = ""
                 "resource": {"type": "string",
                              "description": "Optional file inside the skill folder to read"}},
              "required": ["name"], "additionalProperties": False})
-
-    if cc.get("allow_input", True):
-        add("type_text", "Type text into the currently focused application using the Wayland input method.",
-            {"type": "object", "properties": {"text": {"type": "string", "description": "Text to type"}},
-             "required": ["text"], "additionalProperties": False})
-        add("key_combo", "Press a keyboard shortcut in the focused app, e.g. keys [\"ctrl\",\"l\"] "
-            "or [\"ctrl\",\"shift\",\"t\"]. Use this to navigate app menus and browser chrome.",
-            {"type": "object", "properties": {
-                "keys": {"type": "array", "items": {"type": "string"},
-                         "description": "Modifiers followed by one key, e.g. [\"ctrl\",\"f\"]"}},
-             "required": ["keys"], "additionalProperties": False})
-        add("desktop_move", "Move the desktop pointer to a coordinate or a grounded a11y/window control.",
-            {"type": "object", "properties": {
-                "x": {"type": "integer"}, "y": {"type": "integer"},
-                "query": {"type": "string", "description": "Control text or window title"},
-                "title": {"type": "string", "description": "Alias of query"}},
-             "additionalProperties": False})
-        add("desktop_click", "Click a coordinate or a grounded a11y/window control. "
-            "Requires ydotoold. This can activate arbitrary UI; use only when the user asked for it.",
-            {"type": "object", "properties": {
-                "x": {"type": "integer"}, "y": {"type": "integer"},
-                "query": {"type": "string", "description": "Control text or window title"},
-                "title": {"type": "string", "description": "Alias of query"},
-                "button": {"type": "string", "enum": ["left", "right", "middle"]}},
-             "additionalProperties": False})
-        add("press_key", "Press one key in the currently focused application. Examples: Return, Escape, "
-            "Tab, BackSpace, Left, Right, Up, Down. Use type_text for normal text.",
-            {"type": "object", "properties": {"key": {"type": "string", "description": "wtype key name"}},
-             "required": ["key"], "additionalProperties": False})
-
-    if cc.get("allow_clipboard", True):
-        add("set_clipboard", "Put text on the Wayland clipboard.",
-            {"type": "object", "properties": {"text": {"type": "string", "description": "Clipboard text"}},
-             "required": ["text"], "additionalProperties": False})
-        add("get_clipboard", "Read the current Wayland clipboard as text.",
-            {"type": "object", "properties": {}, "additionalProperties": False})
-        add("read_focused_app_text", "Read the visible text of the focused app (or a window by id) "
-            "by sending Ctrl+A / Ctrl+C and restoring the clipboard. Works for browsers, chat apps "
-            "and other apps that support text selection. Use this before summarizing a page or chat.",
-            {"type": "object", "properties": {
-                "window_id": {"type": "integer", "description": "Optional Niri window id"},
-                "max_chars": {"type": "integer", "description": "Maximum characters"}},
-             "additionalProperties": False})
-
-    if cc.get("allow_audio", True):
-        add("list_audio_devices", "List the current PipeWire/PulseAudio output devices and the default sink.",
-            {"type": "object", "properties": {}, "additionalProperties": False})
-        add("set_default_audio_device", "Select the default audio output device by its sink name from "
-            "list_audio_devices.",
-            {"type": "object", "properties": {"name": {"type": "string",
-                                                       "description": "PulseAudio/PipeWire sink name"}},
-             "required": ["name"], "additionalProperties": False})
-        add("set_audio_volume", "Set the default audio output volume as a percentage (0-150).",
-            {"type": "object", "properties": {"percent": {"type": "integer",
-                                                          "description": "Volume percentage"}},
-             "required": ["percent"], "additionalProperties": False})
 
     if cc.get("allow_translate", True) and services.section_enabled(config, "translation"):
         add("capture_screen", "Capture the current desktop screen or a rectangular region to a local "

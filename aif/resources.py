@@ -6,15 +6,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from .desktop.tools import DESKTOP_TOOLS
 
-_DESKTOP = frozenset({
-    "desktop_ui_action", "desktop_ui_tree",
-    "open_app", "open_url", "focus_window", "close_window", "toggle_fullscreen",
-    "focus_monitor", "move_window_to_monitor", "type_text", "press_key", "key_combo",
-    "desktop_move", "desktop_click", "read_focused_app_text", "get_clipboard",
-    "set_clipboard", "create_document", "annotate_document",
-})
-_AUDIO = frozenset({"set_audio_volume", "set_default_audio_device"})
+
 _TRANSFER = frozenset({"send_file_to_device", "pull_file_from_device",
                        "receive_files_from_phone"})
 
@@ -26,10 +20,11 @@ def capability_resources(name: str) -> tuple[str, ...]:
         return ("android", "desktop")
     if name.startswith(("android_", "mcp__mobile__")):
         return ("android",)
-    if name in _DESKTOP or name.startswith("office_"):
+    if name in DESKTOP_TOOLS:
+        resource = DESKTOP_TOOLS[name].resource
+        return (resource,) if resource else ()
+    if name in ("create_document", "annotate_document") or name.startswith("office_"):
         return ("desktop",)
-    if name in _AUDIO:
-        return ("audio",)
     if name in _TRANSFER:
         return ("transfer",)
     return ()

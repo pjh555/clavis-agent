@@ -11,7 +11,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -197,34 +196,6 @@ CREATE INDEX IF NOT EXISTS idx_agent_events_plan
 CREATE INDEX IF NOT EXISTS idx_agent_events_kind
     ON agent_events(kind, ts);
 """
-
-
-def _query_terms(query: str) -> list[str]:
-    """Tokenize a natural-language query for the LIKE fallback.
-
-    CJK runs are expanded into overlapping 2-6 character n-grams so a sentence
-    can recall a shorter stored fact without an embedding model.
-    """
-    raw = re.findall(r"[\w\u4e00-\u9fff]+", (query or "").lower())
-    terms: list[str] = []
-    for token in raw:
-        if re.search(r"[\u4e00-\u9fff]", token):
-            if len(token) <= 6:
-                terms.append(token)
-            for size in range(2, min(6, len(token)) + 1):
-                for index in range(0, len(token) - size + 1):
-                    terms.append(token[index:index + size])
-        elif len(token) >= 3:
-            terms.append(token)
-    seen: set[str] = set()
-    out: list[str] = []
-    for term in terms:
-        if term and term not in seen:
-            seen.add(term)
-            out.append(term)
-        if len(out) >= 32:
-            break
-    return out
 
 
 @dataclass

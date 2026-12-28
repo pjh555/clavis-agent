@@ -7,11 +7,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from aif.capability import CapabilityRegistry, PermissionPolicy, RiskLevel
 from aif.desktop.selection import read_focused_text
 from aif.desktop.system import SYSTEM_TOOLS
+from aif.desktop.tools import ACTION, DESKTOP_TOOLS, TREE
 from aif.platform.linux import LinuxWaylandPlatform
 from aif.platform_tools import execute_tool, tool_error
+from aif.resources import capability_resources
 from aif.terminal.platform_bridge import PlatformToolBridge
+from aif.tool_catalog import tool_specs
 
 
 def completed(stdout="", code=0, stderr=""):
@@ -146,20 +150,67 @@ class SystemToolTests(unittest.TestCase):
     def invoke(self, tool, args=None, **policy):
         return execute_tool(self.services, tool, args or {}, policy)
 
+    def catalog(self, **cc):
+        services = SimpleNamespace(
+            computer_config=lambda _: cc, section_enabled=lambda *_: False, deepseek_ready=lambda _: False,
+            discover_skills=lambda _: [], mcp_config=lambda _: {"enabled": False},
+            mcp_summary=lambda _: [], session_attachments=lambda _: set())
+        return {spec["function"]["name"]: spec for spec in tool_specs(services, {})}
+
+    def test_desktop_registry_binds_all_contracts(self):
+        self.assertEqual(SYSTEM_TOOLS.keys(), DESKTOP_TOOLS.keys())
+        catalog = self.catalog()
+        self.assertTrue(SYSTEM_TOOLS.keys() <= catalog.keys())
+        registry = CapabilityRegistry()
+        registry.sync_tool_specs(catalog.values(), Mock())
+        self.assertFalse(registry.get(TREE).idempotent)
+        self.assertFalse(registry.get(TREE).side_effect)
+        for name in (ACTION, "desktop_click"):
+            self.assertIs(registry.get(name).risk, RiskLevel.HIGH)
+            self.assertTrue(registry.get(name).side_effect)
+        for name in (TREE, ACTION, "desktop_click", "get_clipboard", "read_focused_app_text"):
+            self.assertEqual(capability_resources(name), ("desktop",))
+        self.assertEqual(capability_resources("set_audio_volume"), ("audio",))
+        self.assertEqual(capability_resources("list_audio_devices"), ())
+
+    def test_discovery_cannot_mutate_tree_validation(self):
+        params = self.catalog()[ACTION]["function"]["parameters"]
+        params["properties"]["action"]["enum"].append("unknown")
+        params["required"].clear()
+        result = self.invoke(ACTION, {"snapshot_id": "a", "node_id": "b", "action": "unknown"})
+        self.assertEqual(result["code"], "invalid_request")
+        self.assertEqual(self.invoke(ACTION, {})["code"], "invalid_request")
+
+    def test_window_selection_requires_windows_but_focused_text_does_not(self):
+        name = "read_focused_app_text"
+        policy = PermissionPolicy(lambda: {"computer_control": {"allow_windows": False}})
+        self.assertTrue(policy.check(name).allowed)
+        self.assertFalse(policy.check(name, arguments={"window_id": 7}).allowed)
+        self.assertNotIn("window_id", self.catalog(allow_windows=False)[name]["function"]["parameters"]["properties"])
+        self.assertIn("window_id", self.catalog()[name]["function"]["parameters"]["properties"])
+
     def test_permissions_precede_io(self):
         policies = {
             "allow_input": ["desktop_move", "desktop_click", "type_text", "press_key",
-                            "key_combo", "read_focused_app_text"],
+                            "key_combo", "read_focused_app_text", ACTION],
             "allow_clipboard": ["set_clipboard", "get_clipboard", "read_focused_app_text"],
             "allow_audio": ["list_audio_devices", "set_default_audio_device", "set_audio_volume"],
             "allow_windows": ["list_windows", "list_monitors", "focus_window", "close_window",
-                              "toggle_fullscreen", "focus_monitor", "move_window_to_monitor"],
-            "allow_launch": ["open_app", "open_url"],
+                              "toggle_fullscreen", "focus_monitor", "move_window_to_monitor", TREE, ACTION],
+            "allow_launch": ["list_installed_apps", "open_app", "open_url"],
         }
         for flag, names in policies.items():
+            disabled = {flag: False}
+            policy = PermissionPolicy(lambda: {"computer_control": disabled})
+            self.assertEqual(SYSTEM_TOOLS.keys() - self.catalog(**disabled).keys(), set(names))
             for name in names:
                 with self.subTest(name=name, permission=flag):
-                    self.assertIn("未启用", self.invoke(name, **{flag: False})["error"])
+                    self.assertFalse(policy.check(name).allowed)
+                    result = self.invoke(name, **disabled)
+                    if name in (TREE, ACTION):
+                        self.assertEqual(result["code"], "forbidden")
+                    else:
+                        self.assertIn("未启用", result["error"])
         self.assertFalse(self.invoke("read_focused_app_text", {"window_id": 8}, allow_windows=False)["ok"])
         for name in SYSTEM_TOOLS:
             self.assertIn("关闭", self.invoke(name, enabled=False)["error"])

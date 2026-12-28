@@ -18,12 +18,6 @@ from .base import (
 )
 
 
-def _bool(value, default=False) -> bool:
-    if value is None:
-        return default
-    return bool(value)
-
-
 class OpenAICompatibleProvider:
     name = "openai-compatible"
 
