@@ -1,6 +1,10 @@
-# Clavis Agent Harness 0.20.0
+# Clavis Agent Harness 0.21.0
 
 一个可嵌入的 Rust Agent 运行时，面向工具调用、目标规划和实时语音协作。宿主可直接链接 `clavis_agent`，也可以启动本地守护进程，通过 HTTP、SSE、App Server 或全双工 WebSocket 调用同一套执行逻辑。运行时不依赖窗口、屏幕、键鼠或 UI 树。
+
+## 0.21 滚动规划与澄清恢复
+
+任务请求设置 `"rolling":true` 后，第二阶段起会根据前一阶段的结果复核后续执行方法。若需要澄清，可保留原任务、检查点和后续依赖，补充指令后继续。参见[滚动规划说明与操作示例](docs/Clavis-Harness-0.21.0.zh-CN.md)。
 
 ## 0.20 长目标与阶段验收
 

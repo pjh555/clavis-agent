@@ -204,3 +204,20 @@ CREATE TABLE IF NOT EXISTS mission_directives(
     revision INTEGER NOT NULL, instruction TEXT NOT NULL,
     PRIMARY KEY(mission,revision)
 );
+
+-- One review per boundary. Attempts are reserved before model I/O.
+CREATE TABLE IF NOT EXISTS mission_reviews(
+    task TEXT PRIMARY KEY REFERENCES mission_steps(task),
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    strategies TEXT NOT NULL DEFAULT '[]',
+    resolution TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mission_questions(
+    task TEXT NOT NULL REFERENCES mission_steps(task),
+    round INTEGER NOT NULL, question TEXT NOT NULL,
+    answer TEXT, consumed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(task,round)
+);

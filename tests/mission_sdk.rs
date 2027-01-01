@@ -96,6 +96,30 @@ async fn sliced_roadmap_exceeds_one_goal_budget() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
     let provider = Arc::new(|r: ModelRequest| async move {
+        if r.messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("CLAVIS_ROLLING_REVIEW_V1")
+        {
+            assert!(r.functions.is_empty());
+            let data: Value = serde_json::from_str(r.messages[1]["content"].as_str().unwrap())?;
+            let from = data["previous"]["ordinal"].as_u64().unwrap();
+            if from > 1 {
+                assert_eq!(
+                    data["suggestions"][0]["approach"],
+                    format!("inspect after {}", from - 1)
+                );
+            }
+            let strategies = data["window"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| json!({"ordinal":s["ordinal"],"approach":format!("inspect after {from}")}))
+                .collect::<Vec<_>>();
+            return Ok(
+                json!({"role":"assistant","content":json!({"source":from,"reason":"previous records checked","strategies":strategies}).to_string()}),
+            );
+        }
         if r.messages.last().unwrap()["role"] == "tool" {
             return Ok(json!({"role":"assistant","content":"Checked twelve records."}));
         }
@@ -121,7 +145,7 @@ async fn sliced_roadmap_exceeds_one_goal_budget() -> Result<()> {
         json!({"required_checks":[{"tool":"read_file","arguments":{"path":"11.txt"},"expect":{"/text":"record 11"}}]});
         24
     ];
-    let a=app.submit_mission(json!({"goal":"Check records 24 times","allowed_tools":["read_file"],"milestones":milestones,"gates":gates,"max_steps":288,"yield_after_steps":6})).await?;
+    let a=app.submit_mission(json!({"goal":"Check records 24 times","rolling":true,"allowed_tools":["read_file"],"milestones":milestones,"gates":gates,"max_steps":288,"yield_after_steps":6})).await?;
     let id = a["mission_id"].as_str().unwrap();
     let mut reopened = false;
     for _ in 0..2000 {
@@ -130,6 +154,14 @@ async fn sliced_roadmap_exceeds_one_goal_budget() -> Result<()> {
             assert!(reopened);
             assert_eq!(r["completed"], 24);
             assert_eq!(r["attempts"], 288);
+            assert_eq!(r["reviews"].as_array().unwrap().len(), 23);
+            assert!(
+                r["reviews"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["state"] == "applied" && r["attempts"] == 1)
+            );
             for s in r["milestones"].as_array().unwrap() {
                 assert_eq!(
                     app.task(s["task_id"].as_str().unwrap())?["operations"]

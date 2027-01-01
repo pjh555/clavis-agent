@@ -194,7 +194,7 @@ fn v1_migration_backfills_threads_and_orders_bounded_items() -> Result<()> {
     assert_eq!(
         db.db()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        16
+        17
     );
     for n in 0..51 {
         let mut w = work("new");
@@ -388,7 +388,7 @@ fn migration_replaces_v12_publication_trigger_and_refuses_newer_databases() -> R
         db.save_team_result("one", 1, 0, &json!({"status":"succeeded","task_id":w.task}))
             .is_err()
     );
-    db.db().execute_batch("PRAGMA user_version=17;")?;
+    db.db().execute_batch("PRAGMA user_version=18;")?;
     drop(db);
     assert!(Store::open(&path).is_err());
     Ok(())

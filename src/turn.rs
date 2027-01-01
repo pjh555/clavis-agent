@@ -101,6 +101,14 @@ impl Runtime {
                 "durable workspace changed"
             );
         }
+        if w.durable.is_some()
+            && !approved
+            && w.executed == 0
+            && w.actions.is_empty()
+            && self.review_boundary(w, limits).await?
+        {
+            return Ok(w.result("paused", "已在阶段交接处暂停，请查看任务审核记录。"));
+        }
         let start_steps = w.executed;
         emit(feed, Progress::Started(w.task.clone())).await?;
         self.progress(w, feed).await?;
@@ -173,6 +181,12 @@ impl Runtime {
                     return Ok(v);
                 }
                 Next::NeedsInput(reply) => {
+                    if w.durable.is_some()
+                        && limits.max_rounds.saturating_sub(w.rounds) >= 3
+                        && self.db.ask_mission(w, &reply)?
+                    {
+                        return Ok(w.result("paused", "等待任务澄清。"));
+                    }
                     let mut v = w.result(
                         "needs_input",
                         &format!("计划尚未通过验收。模型反馈：{reply}"),

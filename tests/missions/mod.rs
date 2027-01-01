@@ -14,6 +14,22 @@ async fn setup() -> (Fixture, Arc<Mutex<Vec<String>>>) {
         let log=log.clone();
         async move{
             let input=req["messages"][1]["content"].as_str().unwrap_or("");
+            if req["messages"][0]["content"].as_str().unwrap().starts_with("CLAVIS_ROLLING_REVIEW_V1"){
+                assert!(req["tools"].as_array().is_none_or(Vec::is_empty));
+                let data:Value=serde_json::from_str(input).unwrap();
+                assert_eq!(data["previous"]["ordinal"],1);
+                assert!(input.contains("Workspace checked"));
+                let count={
+                    let mut entries=log.lock().unwrap();
+                    entries.push("REVIEW".to_owned());
+                    entries.iter().filter(|s|s.as_str()=="REVIEW").count()
+                };
+                if input.contains("crash") && count==1{sleep(Duration::from_secs(30)).await;}
+                let mut d=json!({"source":1,"reason":"workspace inspected","strategies":[{"ordinal":2,"approach":"compare against baseline"}]});
+                if input.contains("malformed"){d["allowed_tools"]=json!(["write_file"]);}
+                if input.contains("unclear"){d["strategies"]=json!([]);d["reason"]=json!("Which folder?");}
+                return Json(json!({"choices":[{"message":{"role":"assistant","content":d.to_string()},"finish_reason":"stop"}]}));
+            }
             if req["messages"][0]["content"].as_str().unwrap().starts_with("CLAVIS_ROADMAP_V1"){
                 assert!(req["tools"].as_array().is_none_or(Vec::is_empty));
                 let mut p=json!({"milestones":stages()});
@@ -21,6 +37,9 @@ async fn setup() -> (Fixture, Arc<Mutex<Vec<String>>>) {
                 return Json(json!({"choices":[{"message":{"role":"assistant","content":p.to_string()},"finish_reason":"stop"}]}));
             }
             if req["tools"][0]["function"]["name"]=="submit_plan" && req["messages"].as_array().unwrap().last().unwrap()["role"]=="user"{
+                if input.contains("ask-first") && req["messages"].as_array().unwrap().len()==2 && input.contains("Milestone 1/2"){
+                    return Json(json!({"choices":[{"message":{"role":"assistant","content":"Which folder?"},"finish_reason":"stop"}]}));
+                }
                 log.lock().unwrap().push(input.to_owned());
             }
             model(Json(req)).await
@@ -115,4 +134,94 @@ async fn stage_round_budget_stops_successor() {
     assert_eq!(report["completed"], 0);
     assert_eq!(report["milestones"][1]["attempts"], 0);
     assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+async fn rolling(f: &Fixture, goal: &str) -> String {
+    let a=f.send(ROOT,json!({"goal":goal,"rolling":true,"milestones":stages(),"allowed_tools":["list_files"]})).await;
+    assert_eq!(a["rolling"], true, "{a}");
+    format!("{ROOT}/{}", a["mission_id"].as_str().unwrap())
+}
+#[tokio::test]
+async fn rolling_review_crash_charges_both_calls_and_does_not_repeat_first_stage() {
+    let (mut f, log) = setup().await;
+    let path = rolling(&f, "crash").await;
+    for _ in 0..100 {
+        if log.lock().unwrap().iter().any(|s| s == "REVIEW") {
+            break;
+        }
+        sleep(Duration::from_millis(60)).await;
+    }
+    let r = f.get(&path).await;
+    assert_eq!(r["reviews"][0]["state"], "planning", "{r}");
+    assert_eq!(r["milestones"][1]["rounds"], 1);
+    f.restart().await;
+    let r = wait(&f, &path, "succeeded").await;
+    assert_eq!(r["reviews"][0]["attempts"], 2);
+    assert_eq!(r["milestones"][1]["rounds"], 5);
+    assert_eq!(r["attempts"], 2);
+    let inputs = log.lock().unwrap();
+    assert_eq!(inputs.len(), 4, "{inputs:?}");
+    assert!(inputs.last().unwrap().contains("compare against baseline"));
+}
+#[tokio::test]
+async fn malformed_review_and_clarification_fail_closed_until_host_revises() {
+    for (goal, attempts) in [("malformed", 2), ("unclear", 1)] {
+        let (mut f, log) = setup().await;
+        let path = rolling(&f, goal).await;
+        let r = wait(&f, &path, "needs_input").await;
+        assert_eq!(r["reviews"][0]["attempts"], attempts);
+        assert_eq!(r["attempts"], 1);
+        assert_eq!(r["reviews"][0]["strategies"], json!([]));
+        f.restart().await;
+        assert_ne!(
+            f.send(&format!("{path}/resume"), json!({})).await["ok"],
+            true
+        );
+        let r = f
+            .send(
+                &format!("{path}/revise"),
+                json!({"expected_revision":0,"instruction":"inspect root only"}),
+            )
+            .await;
+        assert_eq!(r["reviews"][0]["state"], "resolved", "{r}");
+        f.send(&format!("{path}/resume"), json!({})).await;
+        let r = wait(&f, &path, "succeeded").await;
+        assert_eq!(r["reviews"][0]["state"], "overridden");
+        assert_eq!(r["attempts"], 2);
+        assert!(
+            log.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains("inspect root only")
+        );
+    }
+}
+
+#[tokio::test]
+async fn planner_question_survives_restart_and_preserves_successor() {
+    let (mut f, _) = setup().await;
+    let path = rolling(&f, "ask-first").await;
+    let r = wait(&f, &path, "needs_input").await;
+    assert_eq!(r["questions"][0]["question"], "Which folder?");
+    assert_eq!(r["milestones"][1]["status"], "queued");
+    assert_eq!(r["attempts"], 0);
+    f.restart().await;
+    assert_ne!(
+        f.send(&format!("{path}/resume"), json!({})).await["ok"],
+        true
+    );
+    f.send(
+        &format!("{path}/revise"),
+        json!({"instruction":"root","expected_revision":0}),
+    )
+    .await;
+    f.send(&format!("{path}/resume"), json!({})).await;
+    let end = wait(&f, &path, "succeeded").await;
+    assert_eq!(
+        end["milestones"][0]["task_id"],
+        r["milestones"][0]["task_id"]
+    );
+    assert_eq!(end["questions"][0]["answer"], "root");
+    assert_eq!(end["attempts"], 2);
 }

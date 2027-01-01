@@ -43,13 +43,13 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 16, "unsupported database version {version}");
+        ensure!(version <= 17, "unsupported database version {version}");
         db.execute_batch(concat!(
             include_str!("schema.sql"),
             "\n",
             include_str!("store/memory/jobs.sql"),
             include_str!("store/memory/vectors.sql"),
-            "\nPRAGMA user_version=16; COMMIT;"
+            "\nPRAGMA user_version=17; COMMIT;"
         ))?;
         let store = Self {
             conn: Mutex::new(db),

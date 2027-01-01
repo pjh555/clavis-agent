@@ -1,6 +1,7 @@
 //! A mission owns the roadmap, never a second copy of a running Work.
 //! Authority, verification and recovery all stay on the normal goal path.
 use super::*;
+mod rolling;
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,7 @@ impl Runtime {
             b,
             &[
                 "goal",
+                "rolling",
                 "allowed_tools",
                 "allowed_commands",
                 "allowed_write_paths",
@@ -59,6 +61,10 @@ impl Runtime {
                 "yield_after_steps",
             ],
         )?;
+        let rolling = b
+            .get("rolling")
+            .map_or(Some(false), Value::as_bool)
+            .context("rolling must be boolean")?;
         let goal = text(b, "goal");
         ensure!(bounded(goal, 8192), "invalid mission goal");
         let paused = b
@@ -102,6 +108,10 @@ impl Runtime {
         ensure!((1..=32).contains(&n), "expected 1-32 milestones");
         let steps = share(b, "max_steps", n, limits.max_steps)?;
         let rounds = share(b, "max_rounds", n, limits.max_rounds.into())?;
+        ensure!(
+            !rolling || (n >= 2 && rounds >= 5),
+            "rolling requires at least two milestones and five rounds per stage"
+        );
         let mut request = b.clone();
         let obj = request.as_object_mut().unwrap();
         obj.retain(|k, _| {
@@ -184,6 +194,9 @@ impl Runtime {
             for (i,((w,job),s)) in jobs.iter().zip(&plan.milestones).enumerate(){
                 Store::insert_in(tx,w,Some(job))?;
                 tx.execute("INSERT INTO mission_steps(mission,ordinal,task,title,objective,acceptance) VALUES(?,?,?,?,?,?)",params![key,i+1,w.task,s.title,s.objective,s.acceptance])?;
+                if rolling && i>0{
+                    tx.execute("INSERT INTO mission_reviews(task) VALUES(?)",[&w.task])?;
+                }
             }
             Ok(())
         })?;
@@ -198,6 +211,7 @@ impl Runtime {
 // Only the queued -> running transition consumes the handoff. Recovery resumes
 // the resulting checkpoint; it must never append another copy.
 pub(super) fn handoff(tx: &Transaction<'_>, w: &mut Work) -> Result<()> {
+    rolling::clarify(tx, w)?;
     let Some((key,ordinal))=tx.query_row("SELECT mission,ordinal FROM mission_steps JOIN goal_runs USING(task) WHERE task=? AND phase='queued'",[&w.task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,usize>(1)?))).optional()? else{return Ok(())};
     let mut directives =
         tx.prepare("SELECT instruction FROM mission_directives WHERE mission=? ORDER BY revision")?;
@@ -254,13 +268,16 @@ impl Store {
             let mut cancelled=vec![];
             match op{
                 "pause"|"resume"=>{
+                    ensure!(op!="resume" || !rolling::blocked(tx,key)?,"resolve the planning hold with revise before resuming");
                     tx.execute("UPDATE missions SET paused=? WHERE id=?",params![op=="pause",key])?;
                 }
                 "revise"=>{
                     only(b,&["expected_revision","instruction"])?;
                     let instruction=text(b,"instruction");
                     ensure!(paused && b["expected_revision"]==revision && revision<8 && bounded(instruction,1024),"pause first or check revision and instruction");
-                    ensure!(tx.prepare("SELECT 1 FROM mission_steps JOIN goal_runs USING(task) JOIN tasks ON id=task WHERE mission=? AND phase='queued' AND status='paused'")?.exists([key])?,"no pending milestones");
+                    ensure!(rolling::blocked(tx,key)? || tx.prepare("SELECT 1 FROM mission_steps JOIN goal_runs USING(task) JOIN tasks ON id=task WHERE mission=? AND phase='queued' AND status='paused'")?.exists([key])?,"no pending milestones");
+                    tx.execute("UPDATE mission_questions SET answer=? WHERE answer IS NULL AND task IN (SELECT task FROM mission_steps JOIN tasks ON id=task WHERE mission=? AND status='paused')",params![instruction,key])?;
+                    tx.execute("UPDATE mission_reviews SET state='resolved',resolution=? WHERE state='blocked' AND task IN (SELECT task FROM mission_steps JOIN tasks ON id=task WHERE mission=? AND status='paused')",params![instruction,key])?;
                     tx.execute("INSERT INTO mission_directives(mission,revision,instruction) VALUES(?,?,?)",params![key,revision+1,instruction])?;
                     tx.execute("UPDATE missions SET revision=revision+1 WHERE id=?",[key])?;
                 }
@@ -305,6 +322,22 @@ impl Store {
         for field in ["attempts", "rounds"] {
             report[field] = json!(stages.iter().filter_map(|s| s[field].as_u64()).sum::<u64>());
         }
+        let reviews = rows(
+            &db,
+            "SELECT json_object('ordinal',ordinal,'state',state,'attempts',attempts,'revision',revision,'reason',reason,'strategies',json(strategies),'resolution',resolution) FROM mission_reviews JOIN mission_steps USING(task) WHERE mission=? ORDER BY ordinal",
+            [key],
+        )?;
+        let questions=rows(&db,"SELECT json_object('ordinal',ordinal,'round',round,'question',question,'answer',answer)
+            FROM mission_questions JOIN mission_steps USING(task) WHERE mission=? ORDER BY ordinal,round",[key])?;
+        if report["status"] == "paused" && questions.iter().any(|q| q["answer"].is_null()) {
+            report["status"] = json!("needs_input");
+        }
+        report["questions"] = Value::Array(questions);
+        report["rolling"] = json!(!reviews.is_empty());
+        if report["status"] == "paused" && reviews.iter().any(|r| r["state"] == "blocked") {
+            report["status"] = json!("needs_input");
+        }
+        report["reviews"] = Value::Array(reviews);
         report["milestones"] = Value::Array(stages);
         Ok(report)
     }
