@@ -65,6 +65,7 @@
   },
   "recovery": {"auto_resume": false},
   "harness": {
+    "update_plan": false,
     "max_rounds": 12,
     "max_steps": 24,
     "parallel_reads": 4,

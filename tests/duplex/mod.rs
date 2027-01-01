@@ -387,6 +387,15 @@ async fn voice_service_roundtrip_on_loopback_without_hardware() {
         .unwrap()
         .unwrap();
     assert!(matches!(first,Message::Binary(frame) if frame.as_ref() == [1,2]));
+    send(&mut ws, json!({"type":"playback.stop"})).await;
+    assert_eq!(expect(&mut ws, "playback.stopped").await["active"], true);
+    expect(&mut ws, "turn.done").await;
+    send(&mut ws, json!({"type":"text","text":"slow","output":"pcm"})).await;
+    through(&mut ws, "playback.started").await;
+    assert!(matches!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Binary(_)
+    ));
     ws.send(Message::Binary(vec![7; 640 * 3].into()))
         .await
         .unwrap();
@@ -746,4 +755,87 @@ async fn slow_preview_can_be_superseded_and_times_out_without_blocking_the_socke
     sleep(Duration::from_millis(280)).await;
     send(&mut ws, json!({"type":"ping"})).await;
     expect(&mut ws, "pong").await;
+}
+
+#[tokio::test]
+async fn mute_preserves_inference_and_resets_for_the_next_reply() {
+    let f = Fixture::start().await;
+    let mut ws = live(&f).await;
+    send(
+        &mut ws,
+        json!({"type":"text","text":"slow","output":"client"}),
+    )
+    .await;
+    expect(&mut ws, "turn.started").await;
+    send(&mut ws, json!({"type":"playback.stop"})).await;
+    let events = through(&mut ws, "turn.done").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "playback.stopped" && e["active"] == true)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "response.done" && e["text"] == "late result")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "playback.started" || e["type"] == "turn.cancelled")
+    );
+    send(
+        &mut ws,
+        json!({"type":"text","text":"hello","output":"client"}),
+    )
+    .await;
+    assert!(
+        through(&mut ws, "turn.done")
+            .await
+            .iter()
+            .any(|e| e["type"] == "playback.started")
+    );
+}
+
+#[tokio::test]
+async fn spoken_steer_pins_the_delegate_and_rejects_stale_or_wider_scope() {
+    let f = Fixture::start().await;
+    let mut ws = live(&f).await;
+    send(
+        &mut ws,
+        json!({"type":"task.delegate","planning":false,"discussion_only":true,"text":"slow"}),
+    )
+    .await;
+    let task = expect(&mut ws, "task.delegated").await["task_id"].clone();
+    expect(&mut ws, "task.event").await;
+    send(
+        &mut ws,
+        json!({"type":"speech.start","steer_task_id":task,"allowed_tools":["write_file"]}),
+    )
+    .await;
+    expect(&mut ws, "error").await;
+    send(&mut ws, json!({"type":"speech.start","steer_task_id":task})).await;
+    let seq = expect(&mut ws, "speech.started").await["utterance"].clone();
+    send(
+        &mut ws,
+        json!({"type":"speech.partial","utterance":seq,"text":"stop"}),
+    )
+    .await;
+    expect(&mut ws, "speech.partial").await;
+    send(
+        &mut ws,
+        json!({"type":"speech.final","utterance":seq,"text":"chat","steer_task_id":"other"}),
+    )
+    .await;
+    expect(&mut ws, "speech.final").await;
+    assert_eq!(expect(&mut ws, "task.steered").await["task_id"], task);
+    let events = through(&mut ws, "task.done").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"]["type"] == "response.done" && e["event"]["text"] == "你好，Clavis"),
+        "{events:?}"
+    );
+    send(&mut ws, json!({"type":"speech.start","steer_task_id":task})).await;
+    expect(&mut ws, "error").await;
 }

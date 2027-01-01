@@ -193,6 +193,14 @@ impl Entry {
         json!({"name":self.name,"generation":generation,"description":self.description,"short_description":self.short,
             "source":self.source,"allow_implicit_invocation":self.implicit,"mcp_dependencies":self.mcp,"enabled":true})
     }
+    pub(super) fn matches_query(&self, q: &str) -> bool {
+        self.name.to_lowercase().contains(q)
+            || self.description.to_lowercase().contains(q)
+            || self
+                .short
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase().contains(q))
+    }
     pub fn hint(&self) -> Value {
         json!({"name":self.name,"description":self.short.as_ref().unwrap_or(&self.description)})
     }

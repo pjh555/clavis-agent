@@ -44,6 +44,8 @@ struct Config {
     #[serde(default)]
     resources: Vec<String>,
     #[serde(default)]
+    resource_templates: Vec<String>,
+    #[serde(default)]
     prompts: BTreeMap<String, prompts::Policy>,
     #[serde(default, rename = "inputSchemas")]
     input_schemas: BTreeMap<String, Value>,
@@ -103,11 +105,17 @@ impl Config {
             );
         }
         ensure!(
-            !self.tools.is_empty() || !self.resources.is_empty() || !self.prompts.is_empty(),
+            !self.resource_templates.is_empty()
+                || !self.tools.is_empty()
+                || !self.resources.is_empty()
+                || !self.prompts.is_empty(),
             "missing MCP allowlist"
         );
         ensure!(
-            self.tools.len() <= 64 && self.resources.len() <= 64 && self.prompts.len() <= 64,
+            self.resource_templates.len() <= 64
+                && self.tools.len() <= 64
+                && self.resources.len() <= 64
+                && self.prompts.len() <= 64,
             "too many MCP tools, resources or prompts"
         );
         for (i, tool) in self.tools.iter().enumerate() {
@@ -116,6 +124,22 @@ impl Config {
                     && name.len() + tool.len() + 7 <= 64
                     && !self.tools[..i].contains(tool),
                 "invalid or duplicate MCP tool name"
+            );
+        }
+        for (i, template) in self.resource_templates.iter().enumerate() {
+            let head = template
+                .strip_suffix("/{key}")
+                .context("expected MCP template ending in /{key}")?;
+            ensure!(
+                head.len() <= 3967
+                    && head
+                        .split_once("://")
+                        .is_some_and(|(scheme, base)| !scheme.is_empty() && !base.is_empty())
+                    && head
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":/-_.".contains(&b))
+                    && !self.resource_templates[..i].contains(template),
+                "invalid or duplicate MCP template"
             );
         }
         for (i, uri) in self.resources.iter().enumerate() {
@@ -176,6 +200,7 @@ impl Servers {
                 if value["enabled"] != true
                     || (value["tools"].is_null()
                         && value["resources"].is_null()
+                        && value["resource_templates"].is_null()
                         && value["prompts"].is_null())
                 {
                     continue;
@@ -201,7 +226,7 @@ impl Servers {
     pub(crate) fn status(&self) -> Value {
         Value::Array(self.entries.iter().map(|(name,s)|json!({
             "name":name,"enabled":true,"transport":s.cfg.transport(),"tool_count":s.cfg.tools.len(),
-            "resource_count":s.cfg.resources.len(),"prompt_count":s.cfg.prompts.len(),"persistent":s.cfg.persistent()
+            "resource_template_count":s.cfg.resource_templates.len(),"resource_count":s.cfg.resources.len(),"prompt_count":s.cfg.prompts.len(),"persistent":s.cfg.persistent()
         })).collect())
     }
     pub(crate) fn tools(&self, out: &mut Vec<Value>) {
@@ -224,20 +249,37 @@ impl Servers {
         let names: Vec<_> = self
             .entries
             .iter()
-            .filter(|(_, s)| !s.cfg.resources.is_empty())
+            .filter(|(_, s)| !s.cfg.resources.is_empty() || !s.cfg.resource_templates.is_empty())
             .map(|(n, _)| n)
             .collect();
         if !names.is_empty() {
-            out.push(spec(
-                "mcp_list_resources",
-                "List permitted resource URIs on a configured server.",
-                "mcp",
-                "write",
-                json!({"server":{"type":"string","enum":names}}),
-                &["server"],
-            ));
+            let fixed: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(_, s)| !s.cfg.resources.is_empty())
+                .map(|(n, _)| n)
+                .collect();
+            if !fixed.is_empty() {
+                out.push(spec(
+                    "mcp_list_resources",
+                    "List permitted resource URIs on a configured server.",
+                    "mcp",
+                    "write",
+                    json!({"server":{"type":"string","enum":fixed}}),
+                    &["server"],
+                ));
+            }
             out.push(spec("mcp_read_resource","Read a single explicitly permitted resource URI.","mcp","write",
                 json!({"server":{"type":"string","enum":names},"uri":{"type":"string","maxLength":4096}}),&["server","uri"]));
+        }
+        let templates: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, s)| !s.cfg.resource_templates.is_empty())
+            .map(|(n, _)| n)
+            .collect();
+        if !templates.is_empty() {
+            out.push(spec("mcp_list_resource_templates","List permitted URI templates. Replace {key} with 1-128 ASCII letters, digits, _ or - and pass the URI to mcp_read_resource.","mcp","write",json!({"server":{"type":"string","enum":templates}}),&["server"]));
         }
         out.extend_from_slice(&self.prompt_specs);
         for (name, server) in &self.entries {
@@ -265,7 +307,11 @@ impl Servers {
                 );
                 (args["server"].as_str().context("missing server")?, None)
             }
-            "mcp_list_tools" | "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts" => {
+            "mcp_list_resource_templates"
+            | "mcp_list_tools"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
+            | "mcp_list_prompts" => {
                 let count = if name == "mcp_read_resource" { 2 } else { 1 };
                 ensure!(fields.len() == count, "invalid MCP arguments");
                 (args["server"].as_str().context("missing server")?, None)
@@ -303,6 +349,13 @@ impl Servers {
                     .context("MCP prompt not allowed")?;
                 ("prompts/get", policy.parameters(args)?)
             }
+            (None, "mcp_list_resource_templates") => {
+                ensure!(
+                    !server.cfg.resource_templates.is_empty(),
+                    "MCP templates not allowed"
+                );
+                ("resources/templates/list", json!({}))
+            }
             (None, "mcp_list_resources") => {
                 ensure!(
                     !server.cfg.resources.is_empty(),
@@ -313,7 +366,17 @@ impl Servers {
             (None, "mcp_read_resource") => {
                 let uri = args["uri"].as_str().context("missing URI")?;
                 ensure!(
-                    server.cfg.resources.iter().any(|u| u == uri),
+                    server.cfg.resources.iter().any(|u| u == uri)
+                        || server.cfg.resource_templates.iter().any(|t| {
+                            t.strip_suffix("{key}")
+                                .and_then(|prefix| uri.strip_prefix(prefix))
+                                .is_some_and(|key| {
+                                    (1..=128).contains(&key.len())
+                                        && key.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+                                        })
+                                })
+                        }),
                     "MCP resource not allowed"
                 );
                 ("resources/read", json!({"uri":uri}))
@@ -349,10 +412,10 @@ impl Server {
     async fn run(&self, rpc: &mut Rpc, method: &str, params: Value) -> Result<Value> {
         match method {
             "prompts/get" => prompts::project(&rpc.request(method, params).await?),
-            "tools/list" | "resources/list" | "prompts/list" => {
+            "resources/templates/list" | "tools/list" | "resources/list" | "prompts/list" => {
                 let before = rpc.discovery.clone();
                 let mut list = self.discover(rpc, method).await?;
-                if method == "prompts/list" {
+                if matches!(method, "prompts/list" | "resources/templates/list") {
                     list["untrusted"] = json!(true);
                 }
                 rpc.discovery.listed(method, &before, &mut list);
@@ -393,6 +456,7 @@ impl Server {
         let (field, key) = match method {
             "tools/list" => ("tools", "name"),
             "resources/list" => ("resources", "uri"),
+            "resources/templates/list" => ("resourceTemplates", "uriTemplate"),
             "prompts/list" => ("prompts", "name"),
             _ => anyhow::bail!("unknown MCP list"),
         };
@@ -405,7 +469,12 @@ impl Server {
             for item in result[field].as_array().context("missing MCP list")? {
                 let name = item[key].as_str().context("missing MCP item id")?;
                 let desc = item["description"].as_str().unwrap_or_default();
-                if field == "prompts" {
+                if field == "resourceTemplates" {
+                    if !self.cfg.resource_templates.iter().any(|t| t == name) {
+                        continue;
+                    }
+                    items.push(json!({"uriTemplate":name,"name":item["name"].as_str().unwrap_or_default(),"description":desc,"mimeType":item["mimeType"].as_str()}));
+                } else if field == "prompts" {
                     let Some(policy) = self.cfg.prompts.get(name) else {
                         continue;
                     };

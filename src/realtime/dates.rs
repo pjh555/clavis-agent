@@ -47,7 +47,8 @@ fn collect(text: &str, days: &mut Days) {
 // agent's input from an abbreviated correction. A full restatement is safe
 // because it is a fresh request with no data copied from the old one.
 fn plain(options: &Value) -> bool {
-    options.get("context_topics").is_none()
+    options.get("steer_task_id").is_none()
+        && options.get("context_topics").is_none()
         && turn::request(options, "", None)
             == json!({"message":null,"session_id":"","discussion_only":true})
 }

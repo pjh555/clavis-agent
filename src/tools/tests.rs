@@ -9,7 +9,7 @@ fn fixture() -> (tempfile::TempDir, App) {
     let config = json!({
         "permissions":{"files_read":true,"files_write":true,"allow_web":true},
         "web":{"enabled":true,"endpoint":"http://127.0.0.1"},
-        "mcp":{"enabled":true,"servers":{"local":{"enabled":true,"command":"/bin/false","tools":["query"],"prompts":{"review":{"required":["code"]}},"inputSchemas":{"query":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}}}
+        "mcp":{"enabled":true,"servers":{"local":{"enabled":true,"command":"/bin/false","resource_templates":["memo://notes/{key}"],"tools":["query"],"prompts":{"review":{"required":["code"]}},"inputSchemas":{"query":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}}}
     });
     let rt = Runtime::new(config, dir.path(), &dir.path().join("files")).unwrap();
     (dir, rt)
@@ -31,6 +31,8 @@ fn mcp_and_web_review_ignore_broad_grants_and_filter_arguments() {
     let (_dir, rt) = fixture();
     for step in [
         json!({"name":"mcp_list_tools","args":{"server":"local"}}),
+        json!({"name":"mcp_list_resource_templates","args":{"server":"local"}}),
+        json!({"name":"mcp_read_resource","args":{"server":"local","uri":"memo://notes/test-1"}}),
         json!({"name":"mcp__local__query","args":{"q":"hello"}}),
         json!({"name":"mcp_list_prompts","args":{"server":"local"}}),
         json!({"name":"mcp_get_prompt","args":{"server":"local","name":"review","arguments":{"code":"sample"}}}),

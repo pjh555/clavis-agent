@@ -292,3 +292,32 @@ fn invalid_optional_interface_hints_do_not_shadow_an_existing_package() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn search_paginates_beyond_prompt_without_loading_private_skills() -> Result<()> {
+    let work = tempdir()?;
+    let base = work.path().join(".agents/skills");
+    for n in 0..11 {
+        package(&base, &format!("doc-{n:02}"), "PDF 中文", "body-secret")?;
+    }
+    let hidden = package(&base, "a-hidden", "PDF 中文", "private")?;
+    fs::create_dir_all(hidden.join("agents"))?;
+    fs::write(
+        hidden.join("agents/openai.yaml"),
+        "policy:\n  allow_implicit_invocation: false\n",
+    )?;
+    package(&base, "b-disabled", "PDF 中文", "secret")?;
+    let snapshot=Skills::new(work.path(),&json!({"skills":{"user":false,"disabled_names":["b-disabled"]},"context":{"max_bytes":64}}))?.snapshot();
+    assert!(snapshot.prompt("pdf")?.is_empty());
+    let first = snapshot.search(&json!({"query":"pdf"}))?;
+    assert_eq!(first["next_after"], "doc-09");
+    assert!(!first.to_string().contains("secret"));
+    let mut args =
+        json!({"query":"中文","after":first["next_after"],"expected_generation":"stale"});
+    assert!(snapshot.search(&args).is_err());
+    args["expected_generation"] = first["generation"].clone();
+    let second = snapshot.search(&args)?;
+    assert_eq!(second["items"][0]["name"], "doc-10");
+    assert!(second["next_after"].is_null());
+    Ok(())
+}

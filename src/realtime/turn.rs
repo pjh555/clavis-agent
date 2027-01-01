@@ -107,7 +107,13 @@ pub(super) fn request(command: &Value, session: &str, context: Option<Value>) ->
     body
 }
 
-pub(super) async fn run(app: App, work: Work, tx: mpsc::Sender<TurnEvent>, output: Output) {
+pub(super) async fn run(
+    app: App,
+    work: Work,
+    tx: mpsc::Sender<TurnEvent>,
+    output: Output,
+    mute: tokio_util::sync::CancellationToken,
+) {
     let speak = work.use_model && !matches!(output, Output::None);
     let incremental = output.incremental(&work);
     let (events, mut rx) = mpsc::channel(32);
@@ -164,7 +170,14 @@ pub(super) async fn run(app: App, work: Work, tx: mpsc::Sender<TurnEvent>, outpu
         }
         drop(audio);
     };
-    tokio::join!(inference, output.playback(&app, &tx, phrases));
+    // Drop the receiver on mute so inference can never block on a full audio queue.
+    let playback = async {
+        tokio::select! { biased;
+            _=mute.cancelled()=>{},
+            _=output.playback(&app, &tx, phrases)=>{},
+        }
+    };
+    tokio::join!(inference, playback);
     let _ = tx.send(TurnEvent::Done).await;
 }
 

@@ -268,6 +268,36 @@ impl Snapshot {
             .collect()
     }
 
+    pub(crate) fn search(&self, args: &Value) -> Result<Value> {
+        let query = args["query"].as_str().context("missing query")?.trim();
+        ensure!(
+            (1..=128).contains(&query.chars().count()),
+            "invalid skill query"
+        );
+        let query = query.to_lowercase();
+        let after = args["after"].as_str().unwrap_or_default();
+        if args.get("after").is_some() {
+            self.check_generation(&args["expected_generation"])?;
+            ensure!(
+                self.visible()
+                    .any(|s| s.name == after && s.implicit && s.matches_query(&query)),
+                "invalid skill cursor"
+            );
+        }
+        let mut items: Vec<_> = self
+            .visible()
+            .filter(|s| s.implicit && s.name.as_str() > after && s.matches_query(&query))
+            .take(11)
+            .map(Entry::hint)
+            .collect();
+        let next = if items.len() > 10 {
+            items.pop();
+            items[9]["name"].clone()
+        } else {
+            Value::Null
+        };
+        Ok(json!({"generation":self.generation,"items":items,"next_after":next,"untrusted":true}))
+    }
     pub(crate) fn check_generation(&self, expected: &Value) -> Result<()> {
         ensure!(
             *expected == self.generation,

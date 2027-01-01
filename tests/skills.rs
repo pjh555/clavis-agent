@@ -437,3 +437,31 @@ async fn skill_interface_hints_stay_out_of_selected_prompt_and_resource_authorit
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn search_then_load_is_generation_bound_and_scoped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let cfg = json!({"skills":{"user":false}});
+    drop(Harness::open(&state, cfg.clone(), vec![], None)?);
+    install(&state.join("files"), "weekly", "private-marker")?;
+    let app = Harness::open(&state, cfg, vec![], None)?;
+    let mut request = json!({"name":"search_skills","arguments":{"query":"NOTES"}});
+    let found = app.run(request.clone()).await?;
+    assert_eq!(found["output"]["items"][0]["name"], "weekly", "{found}");
+    assert!(!found.to_string().contains("private-marker"));
+    let load = json!({"name":"load_skill","arguments":{"name":"weekly","expected_generation":found["output"]["generation"]}});
+    assert_eq!(
+        app.run(load.clone()).await?["output"]["content"],
+        "private-marker"
+    );
+    app.refresh_skills().await?;
+    assert_ne!(app.run(load).await?["status"], "succeeded");
+    request["allowed_tools"] = json!(["load_skill"]);
+    assert!(
+        !app.run(request)
+            .await
+            .is_ok_and(|v| v["status"] == "succeeded")
+    );
+    Ok(())
+}

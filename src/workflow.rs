@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Limits {
+    pub update_plan: bool,
     pub max_rounds: u8,
     pub max_steps: usize,
     pub parallel_reads: usize,
@@ -22,6 +23,7 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            update_plan: false,
             max_rounds: 12,
             max_steps: MAX_STEPS,
             parallel_reads: 4,
@@ -71,6 +73,8 @@ struct Step {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Workflow {
     pub autonomous: bool,
+    #[serde(default)]
+    pub checklist: Option<Value>,
     #[serde(default)]
     pub audit: crate::verification::Audit,
     #[serde(default)]
@@ -196,7 +200,7 @@ impl Workflow {
         }
     }
     pub fn snapshot(&self, id: &str) -> Value {
-        json!({"plan_id":id,"mode":if self.autonomous{"autonomous"}else{"explicit"},"revision":self.revision,"replans":self.replans,"steps":self.steps,"verification":self.audit.view(),"pending_changes":self.audit.pending_targets().len(),"pending_command_checks":self.outstanding_commands().len(),"checks":{"total":self.required.len(),"passed":self.required.iter().filter(|(_,met)|*met).count()}})
+        json!({"checklist":self.checklist,"plan_id":id,"mode":if self.autonomous{"autonomous"}else{"explicit"},"revision":self.revision,"replans":self.replans,"steps":self.steps,"verification":self.audit.view(),"pending_changes":self.audit.pending_targets().len(),"pending_command_checks":self.outstanding_commands().len(),"checks":{"total":self.required.len(),"passed":self.required.iter().filter(|(_,met)|*met).count()}})
     }
     pub fn track_command(&mut self, a: &Action, passed: bool) {
         self.command_checks
@@ -307,6 +311,7 @@ impl crate::store::Store {
                         "explicit" => false,
                         _ => return None,
                     },
+                    checklist: snap.get("checklist").filter(|v| !v.is_null()).cloned(),
                     revision: serde_json::from_value(snap["revision"].clone()).ok()?,
                     replans: serde_json::from_value(snap["replans"].clone()).ok()?,
                     steps: serde_json::from_value(snap["steps"].clone()).ok()?,

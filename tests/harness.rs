@@ -405,3 +405,141 @@ async fn malformed_proposals_are_rejected_before_scheduling() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn checklist_repair_is_visible_but_cannot_complete_a_goal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut cfg = config();
+    cfg["harness"] = json!({"update_plan":true});
+    let model: Arc<dyn Model> = Arc::new(|req: ModelRequest| async move {
+        assert_eq!(req.functions[1]["function"]["name"], "update_plan");
+        let last = req.messages.last().unwrap();
+        let (id, plan) = match last["tool_call_id"].as_str() {
+            None => (
+                "invalid",
+                json!([{"step":"read","status":"in_progress"},{"step":"verify","status":"in_progress"}]),
+            ),
+            Some("invalid") => {
+                assert!(last["content"].as_str().unwrap().contains("at most one"));
+                ("fixed", json!([{"step":"read","status":"completed"}]))
+            }
+            Some("fixed") => return Ok(answer("claimed done")),
+            _ => panic!("unexpected round"),
+        };
+        Ok(
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":"update_plan","arguments":json!({"plan":plan}).to_string()}}]}),
+        )
+    });
+    let app = Harness::open(root.path().join("state"), cfg, vec![], Some(model))?;
+    let result = app.run(goal()).await?;
+    assert_eq!(result["status"], "needs_input", "{result}");
+    assert_eq!(result["plan"]["steps"], json!([]));
+    assert_eq!(result["plan"]["checklist"]["plan"][0]["step"], "read");
+    assert_eq!(result["plan"]["replans"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn planner_finds_skill_and_reads_approved_template_after_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    drop(Harness::open(&state, config(), vec![], None)?);
+    let dir = state.join("files/.agents/skills/notes");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: notes\ndescription: inspect memo\n---\nRead memo://notes/test-1",
+    )?;
+    let server = r#"
+        read init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"resources":{}}}}'
+        read ready
+        read request
+        case "$request" in *resources/read*test-1*) ;; *) exit 2;; esac
+        echo '{"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"memo://notes/test-1","text":"42"}]}}'
+    "#;
+    let cfg = json!({"skills":{"user":false},"harness":{"update_plan":true},"mcp":{"enabled":true,"servers":{"docs":{"command":"/bin/sh","enabled":true,"args":["-c",server],"resource_templates":["memo://notes/{key}"]}}}});
+    let model: Arc<dyn Model> = Arc::new(|req: ModelRequest| async move {
+        if req.functions.is_empty() {
+            return Ok(answer(&json!({"decision":"accept","effect":"observe","evidence":["3:read"],"reason":"memo contains 42"}).to_string()));
+        }
+        let last = req.messages.last().unwrap();
+        let output = || -> Result<Value> {
+            let report: Value = serde_json::from_str(last["content"].as_str().unwrap())?;
+            Ok(report["results"][0]["output"].clone())
+        };
+        match last["tool_call_id"].as_str() {
+            None => Ok(
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"todo","type":"function","function":{"name":"update_plan","arguments":json!({"plan":[{"step":"Inspect memo","status":"in_progress"}]}).to_string()}}]}),
+            ),
+            Some("todo") => Ok(proposal(
+                "search",
+                json!([step("find", "search_skills", json!({"query":"memo"}))]),
+            )),
+            Some("search") => {
+                let page = output()?;
+                Ok(proposal(
+                    "load",
+                    json!([step(
+                        "guide",
+                        "load_skill",
+                        json!({"name":page["items"][0]["name"],"expected_generation":page["generation"]})
+                    )]),
+                ))
+            }
+            Some("load") => {
+                let instruction = output()?;
+                let uri = instruction["content"]
+                    .as_str()
+                    .unwrap()
+                    .trim()
+                    .strip_prefix("Read ")
+                    .unwrap();
+                Ok(proposal(
+                    "memo",
+                    json!([step(
+                        "read",
+                        "mcp_read_resource",
+                        json!({"server":"docs","uri":uri})
+                    )]),
+                ))
+            }
+            Some("memo") => {
+                assert_eq!(output()?["contents"][0]["text"], "42");
+                Ok(answer("42"))
+            }
+            _ => panic!("unexpected planning round"),
+        }
+    });
+    let app = Harness::open(&state, cfg.clone(), vec![], Some(model.clone()))?;
+    let waiting = app.run(goal()).await?;
+    assert_eq!(waiting["status"], "waiting_approval", "{waiting}");
+    drop(app);
+    let app = Harness::open(&state, cfg, vec![], Some(model))?;
+    let renewed = app
+        .decide(
+            waiting["task_id"].as_str().unwrap(),
+            waiting["approval_id"].as_str().unwrap(),
+            true,
+            None,
+        )
+        .await?;
+    // A new process may have a different MCP executable. The old ticket
+    // must never authorize a dispatch against the new server.
+    assert_eq!(renewed["status"], "waiting_approval");
+    assert_ne!(renewed["approval_id"], waiting["approval_id"]);
+    assert_eq!(renewed["plan"]["checklist"], waiting["plan"]["checklist"]);
+    let done = app
+        .decide(
+            waiting["task_id"].as_str().unwrap(),
+            renewed["approval_id"].as_str().unwrap(),
+            true,
+            None,
+        )
+        .await?;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["reply"], "42");
+    assert_eq!(done["plan"]["checklist"], waiting["plan"]["checklist"]);
+    assert_eq!(done["plan"]["steps"].as_array().unwrap().len(), 3);
+    Ok(())
+}

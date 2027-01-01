@@ -164,6 +164,7 @@ impl Audit {
                     | "mcp_list_prompts"
                     | "mcp_get_prompt"
                     | "mcp_list_resources"
+                    | "mcp_list_resource_templates"
                     | "mcp_read_resource"
             );
         self.records.push(Evidence {

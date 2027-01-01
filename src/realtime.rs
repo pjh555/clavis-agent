@@ -170,6 +170,7 @@ struct Session {
     sid: String,
     seq: u64,
     turn_id: u64,
+    playback: tokio_util::sync::CancellationToken,
     turn: Worker<TurnEvent>,
     discussion_turn: bool,
     mic: Worker<Hearing>,
@@ -202,6 +203,7 @@ impl Session {
             sid: id(),
             seq: 0,
             turn_id: 0,
+            playback: Default::default(),
             turn: Worker::default(),
             discussion_turn: false,
             mic: Worker::default(),
@@ -299,7 +301,7 @@ impl Session {
             "streaming_asr_available":self.app.config["realtime"]["streaming_asr"]==true,
             "progressive_asr_available":self.app.config["realtime"]["progressive_asr"]==true,
             "speculative_reply_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["speculative_reply"]==true,
-            "capabilities":["steer","speech","pcm16le","context","task.delegate"]}))
+            "capabilities":["steer","speech","pcm16le","context","task.delegate","playback.stop","speech.steer"]}))
             .await?;
         loop {
             let outcome = tokio::select! {
@@ -387,6 +389,16 @@ impl Session {
             .await
     }
     async fn reply(&mut self, event: TurnEvent) -> Result<()> {
+        // Audio may already be queued when the client requests silence.
+        if self.playback.is_cancelled()
+            && match &event {
+                TurnEvent::Speaking(..) | TurnEvent::Pcm(..) => true,
+                TurnEvent::Wire(v) => v["type"] == "playback.finished",
+                TurnEvent::Done => false,
+            }
+        {
+            return Ok(());
+        }
         let packet = match event {
             TurnEvent::Wire(v) => v,
             TurnEvent::Speaking(phrase, format, stop) => {
@@ -422,14 +434,19 @@ impl Session {
     async fn begin(&mut self) -> Result<()> {
         // Ambient speech must not cancel playback, tools or approvals. When a
         // wake word is required, supersede only the preceding ASR generation.
-        let event = if self.wake.is_some() {
+        let targeted = self.audio_options.get("steer_task_id").is_some();
+        let event = if self.wake.is_some() || targeted {
             tokio::join!(
                 self.recognizer.stop(),
                 self.stream.cancel(),
                 self.progressive.cancel(),
                 self.preview.stop()
             );
-            "speech.detected"
+            if self.wake.is_some() {
+                "speech.detected"
+            } else {
+                "speech.started"
+            }
         } else {
             self.interrupt(false).await?;
             "speech.started"
@@ -463,7 +480,8 @@ impl Session {
         }
         // Even a seemingly correct wake prefix can disappear in a revision.
         if let Some(wake) = self.wake.as_deref() {
-            if self.audio_options["early_wake"] == true
+            if self.audio_options.get("steer_task_id").is_none()
+                && self.audio_options["early_wake"] == true
                 && self.discussion_turn
                 && self.turn.active()
                 && let Some(samples) = samples
@@ -494,7 +512,8 @@ impl Session {
             };
             packet["samples"] = json!(samples);
         }
-        if !self.dates.enabled()
+        if self.audio_options.get("steer_task_id").is_none()
+            && !self.dates.enabled()
             && let Some(mode) =
                 preview::Mode::select(&self.app.config, &self.audio_options, &self.sid)
         {
@@ -528,7 +547,9 @@ impl Session {
                     .send(json!({"type":"speech.ignored","utterance":seq}))
                     .await;
             }
-            self.interrupt(false).await?;
+            if self.audio_options.get("steer_task_id").is_none() {
+                self.interrupt(false).await?;
+            }
             self.send(json!({"type":"speech.started","utterance":seq}))
                 .await?;
         }
@@ -561,6 +582,24 @@ impl Session {
         }
         let accepted = packet["text"].clone();
         self.send(packet).await?;
+        // The capture owner pins the delegate before transcription. A final
+        // transcript may never retarget a newer task or change its grants.
+        if let Some(task) = self.audio_options.get("steer_task_id")
+            && intent != Intent::Ignore
+        {
+            self.delegate.check_target(task)?;
+            let kind = if intent == Intent::Stop {
+                "task.stop"
+            } else {
+                "task.steer"
+            };
+            let command = json!({"type":kind,"task_id":task,"text":accepted});
+            let result = self
+                .delegate
+                .command(self.app.clone(), &command, None)
+                .await?;
+            return self.send(result).await;
+        }
         match intent {
             Intent::Request => {
                 let mut request = self.audio_options.clone();
@@ -667,10 +706,21 @@ impl Session {
         self.interrupt(!spoken).await?;
         self.discussion_turn = c["discussion_only"] == true && turn::plain_discussion(&work);
         self.turn_id += 1;
-        self.turn.start(move |tx| turn::run(app, work, tx, output));
+        self.playback = Default::default();
+        let mute = self.playback.clone();
+        self.turn
+            .start(move |tx| turn::run(app, work, tx, output, mute));
         Ok(())
     }
     fn validate_input(&self, c: &Value) -> Result<()> {
+        if let Some(task) = c.get("steer_task_id") {
+            self.delegate.check_target(task)?;
+            ensure!(
+                turn::request(c, "", None).as_object().unwrap().len() == 2
+                    && c.get("context_topics").is_none(),
+                "steering inherits delegate scope"
+            );
+        }
         ensure!(
             c.get("transcriber").is_none_or(Value::is_string),
             "transcriber must be a string"
@@ -694,6 +744,12 @@ impl Session {
         match text(&c, "type") {
             "ping" => self.send(json!({"type":"pong"})).await?,
             "stop" => self.stop_all().await?,
+            "playback.stop" => {
+                let active = self.turn.active() && !self.playback.is_cancelled();
+                self.playback.cancel();
+                self.send(json!({"type":"playback.stopped","active":active}))
+                    .await?;
+            }
             "steer" => {
                 ensure!(self.turn.active(), "no active turn");
                 app.threads.steer(
@@ -727,6 +783,9 @@ impl Session {
                     !self.mic.active() && self.pcm.is_none(),
                     "another audio input is active"
                 );
+                if self.audio_options.get("steer_task_id") != c.get("steer_task_id") {
+                    self.dates.reset();
+                }
                 self.audio_options = c;
                 self.begin().await?;
             }

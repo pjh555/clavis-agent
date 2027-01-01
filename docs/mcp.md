@@ -1,6 +1,10 @@
 # MCP 工具、资源和提示模板
 
-Clavis 0.15 在 Rust 客户端中支持本地 stdio 和基于 POST 的 Streamable HTTP。只有配置文件列出的服务、工具、资源和提示模板才可使用。查询目录、获取模板、读资源和调用工具全部经过运行时权限与逐次审批。请仅配置受信任的服务。
+Clavis 0.16 在 Rust 客户端中支持本地 stdio 和基于 POST 的 Streamable HTTP。只有配置文件列出的服务、工具、资源和提示模板才可使用。查询目录、获取模板、读资源和调用工具全部经过运行时权限与逐次审批。请仅配置受信任的服务。
+
+## 资源 URI 模板
+
+服务配置的 `resource_templates` 数组与固定的 `resources` 分开管理。运行 `mcp_list_resource_templates` 获取允许使用的模板，把末尾 `{key}` 替换为一个合法的路径段后调用 `mcp_read_resource`。只批准明确可信的前缀，该授权覆盖前缀下所有合法键。详见[示例与约束](Clavis-Harness-0.16.0.zh-CN.md)。
 
 ## 配置
 

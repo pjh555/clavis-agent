@@ -19,6 +19,13 @@ pub(super) struct Delegate {
 }
 
 impl Delegate {
+    pub(super) fn check_target(&self, task: &Value) -> Result<()> {
+        ensure!(
+            self.worker.active() && task.as_str() == Some(self.task.as_str()),
+            "stale task id"
+        );
+        Ok(())
+    }
     pub(super) async fn stop(&mut self, app: &App) -> Result<bool> {
         let active = self.worker.active();
         self.worker.stop().await;
@@ -52,7 +59,7 @@ impl Delegate {
             self.session = sid;
             self.task = w.task.clone();
             self.worker
-                .start(move |tx| turn::run(app, w, tx, Output::None));
+                .start(move |tx| turn::run(app, w, tx, Output::None, Default::default()));
             return Ok(
                 json!({"type":"task.delegated","task_id":self.task,"thread_id":self.session}),
             );
@@ -65,10 +72,7 @@ impl Delegate {
             "task.status" => json!({"type":"task.status","task":self.current(&app)?}),
             "task.stop" => json!({"type":"task.stopped","cancelled":self.stop(&app).await?}),
             "task.steer" => {
-                ensure!(
-                    self.worker.active() && text(c, "task_id") == self.task,
-                    "stale task id"
-                );
+                self.check_target(&c["task_id"])?;
                 app.threads.steer(
                     &app.db,
                     &self.session,

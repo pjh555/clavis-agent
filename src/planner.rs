@@ -1,5 +1,4 @@
-//! Simple chat uses normal tool calling. Goal mode offers the planner only
-//! submit_plan, a proposal channel with no direct execution privileges.
+//! Goal mode separates actionable proposals from advisory progress notes.
 use crate::{
     ModelRequest,
     domain::*,
@@ -72,10 +71,11 @@ impl Runtime {
         }
         if planned {
             let calls = calls.unwrap();
-            ensure!(calls.len() == 1, "expected a single submit_plan proposal");
+            ensure!(calls.len() == 1, "expected a single planner call");
             let request = Action::from_model(&calls[0])?;
             ensure!(
-                request.name == "submit_plan",
+                request.name == "submit_plan"
+                    || (limits.update_plan && request.name == "update_plan"),
                 "planner cannot invoke tools directly"
             );
             ensure!(
@@ -84,6 +84,24 @@ impl Runtime {
                     .any(|m| m["tool_call_id"] == request.call_id),
                 "duplicate plan call id"
             );
+            if request.name == "update_plan" {
+                let flow = w.workflow.as_mut().unwrap();
+                let response = match validate_checklist(&request.args) {
+                    Ok(()) => {
+                        flow.checklist = Some(request.args);
+                        "Checklist updated. No actions executed.".to_owned()
+                    }
+                    Err(e) => {
+                        flow.retry(limits)?;
+                        e.to_string()
+                    }
+                };
+                w.messages.push(msg);
+                w.messages
+                    .push(json!({"role":"tool","tool_call_id":request.call_id,"content":response}));
+                self.progress(w, feed).await?;
+                return Ok(Next::Replan);
+            }
             let proposal = (|| -> Result<_> {
                 ensure!(
                     request.args.as_object().unwrap().len() == 1,
@@ -158,7 +176,11 @@ impl Runtime {
         let catalog = self.model_catalog(w)?;
         let functions = if planned {
             ensure!(!catalog.is_empty(), "no available tools for planning");
-            vec![workflow::tool_schema(&catalog)]
+            let mut tools = vec![workflow::tool_schema(&catalog)];
+            if limits.update_plan {
+                tools.push(checklist_schema());
+            }
+            tools
         } else {
             catalog.iter().map(|t|{
                 let schema=json!({"name":t["name"],"description":t["description"],"parameters":t["parameters"]});
@@ -301,8 +323,49 @@ impl Runtime {
             w.messages.push(json!({"role":"user","content":s}));
         }
         if let Some(flow) = w.workflow.as_mut() {
+            flow.checklist = None;
             flow.needs_replan = true;
         }
         emit(feed, Progress::Superseded).await
     }
+}
+
+fn checklist_schema() -> Value {
+    json!({"type":"function","function":{"name":"update_plan","description":"Share or revise the user-visible checklist. At most one in_progress item. This does not execute steps or establish evidence. Use submit_plan for actions.",
+    "parameters":{"type":"object","additionalProperties":false,"required":["plan"],"properties":{
+        "explanation":{"type":"string","maxLength":512},
+        "plan":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","additionalProperties":false,"required":["step","status"],"properties":{
+            "step":{"type":"string","maxLength":256,"minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed"]}
+        }}}
+    }}}})
+}
+fn validate_checklist(v: &Value) -> Result<()> {
+    let items = v["plan"].as_array().context("expected plan array")?;
+    ensure!(
+        (1..=24).contains(&items.len())
+            && v.as_object()
+                .unwrap()
+                .keys()
+                .all(|k| matches!(k.as_str(), "plan" | "explanation"))
+            && v.get("explanation")
+                .is_none_or(|s| s.as_str().is_some_and(|t| t.chars().count() <= 512)),
+        "invalid checklist or explanation"
+    );
+    let mut active = 0;
+    for item in items {
+        ensure!(
+            item.as_object().is_some_and(|m| m.len() == 2)
+                && item["step"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 256)
+                && matches!(
+                    item["status"].as_str(),
+                    Some("in_progress" | "completed" | "pending")
+                ),
+            "invalid checklist item"
+        );
+        active += usize::from(item["status"] == "in_progress");
+    }
+    ensure!(active <= 1, "at most one in_progress item");
+    Ok(())
 }

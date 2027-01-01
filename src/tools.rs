@@ -266,6 +266,8 @@ fn memory_tools() -> Vec<Value> {
     vec![
         json!({"name":"recall_memory","permission":"memory","risk":"read","description":"Rank stored facts for the current agent and namespace. Use short keywords. Omit namespace to use the active scope.","parameters":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string","maxLength":128}},"required":["query"]}}),
         json!({"name":"remember","permission":"memory","risk":"write","description":"Remember a non-sensitive fact only on explicit user request. Omit namespace to use the active scope.","parameters":{"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","minLength":1,"maxLength":32768},"namespace":{"type":"string","maxLength":128},"ttl_days":{"type":"number","minimum":0,"maximum":36500}},"required":["key","value"]}}),
+        json!({"name":"search_skills","permission":"skills","risk":"read","description":"Search enabled implicit file skills by name or description beyond the prompt catalog. Use load_skill with the returned generation. Use next_after as after to paginate.",
+        "parameters":{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":128},"after":{"type":"string"},"expected_generation":{"type":"string"}},"required":["query"]}}),
         json!({"name":"list_skill_resources","permission":"skills","risk":"read",
             "description":"List one enabled skill directory without reading contents. Directory defaults to references. Also accepts assets, scripts and subdirectories. Pass next_after as after for the next page.",
             "parameters":{"type":"object","properties":{

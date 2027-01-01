@@ -211,3 +211,58 @@ async fn cyclic_pagination_and_malformed_call_responses_fail_closed() -> Result<
 
 #[path = "mcp/persistent.rs"]
 mod persistent;
+
+#[tokio::test]
+async fn template_discovery_filters_pages_and_binds_one_path_segment() -> Result<()> {
+    let root = tempdir()?;
+    let mut cfg = configured(
+        r#"
+        set -e
+        read init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"resources":{}}}}'
+        read ready
+        read request
+        case "$request" in
+          *resources/templates/list*)
+            echo '{"jsonrpc":"2.0","id":2,"result":{"resourceTemplates":[{"uriTemplate":"file://private/{key}"}],"nextCursor":"two"}}'
+            read request
+            case "$request" in *two*) ;; *) exit 2;; esac
+            echo '{"jsonrpc":"2.0","id":3,"result":{"resourceTemplates":[{"uriTemplate":"memo://notes/{key}","name":"note"}]}}';;
+          *resources/read*test-1*)
+            echo '{"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"memo://notes/test-1","text":"hello"}]}}';;
+          *) exit 1;;
+        esac
+    "#,
+    );
+    let server = &mut cfg["mcp"]["servers"]["demo"];
+    server["tools"] = json!([]);
+    server["resource_templates"] = json!(["memo://notes/{key}"]);
+    server["persistent"] = json!(false);
+    let local = Local::new(root.path().into(), &cfg)?;
+    let list = local
+        .call("s", "mcp_list_resource_templates", json!({"server":"demo"}))
+        .await?;
+    assert_eq!(list["resourceTemplates"].as_array().unwrap().len(), 1);
+    assert!(!list.to_string().contains("private"));
+    for suffix in ["", "..", "a/b", "%2f", "x?bad", "a#frag", "a.b"] {
+        assert!(
+            local
+                .validate_mcp_call(
+                    "mcp_read_resource",
+                    &json!({"server":"demo","uri":format!("memo://notes/{suffix}")})
+                )
+                .is_err()
+        );
+    }
+    let result = local
+        .call(
+            "s",
+            "mcp_read_resource",
+            json!({"server":"demo","uri":"memo://notes/test-1"}),
+        )
+        .await?;
+    assert_eq!(result["contents"][0]["text"], "hello");
+    cfg["mcp"]["servers"]["demo"]["resource_templates"] = json!(["memo://{key}/notes"]);
+    assert!(Local::new(root.path().into(), &cfg).is_err());
+    Ok(())
+}
