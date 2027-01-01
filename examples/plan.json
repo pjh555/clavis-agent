@@ -1,0 +1,7 @@
+{
+  "steps": [
+    {"id":"scan","tool":"list_files","arguments":{}},
+    {"id":"save","tool":"write_file","arguments":{"path":"harness-note.txt","content":"hello"},"depends_on":["scan"]},
+    {"id":"verify","tool":"read_file","arguments":{"path":"harness-note.txt"},"depends_on":["save"],"expect":{"/text":"hello"}}
+  ]
+}

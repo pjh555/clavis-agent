@@ -1,0 +1,333 @@
+//! Exercise the real Git and JSONL boundaries. Only model answers are scripted.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::symlink,
+    path::Path,
+    process::{Child, ChildStdout, Command, Stdio},
+};
+use tempfile::{TempDir, tempdir};
+
+const SOURCE: &str = "pub const fn answer() -> i32 { 41 }\n";
+const CHECK: &str = "mod calc; const _: () = assert!(calc::answer() == 42);\n";
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("/usr/bin/git")
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?} {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn checkout() -> TempDir {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), CHECK).unwrap();
+    fs::write(root.join("src/calc.rs"), SOURCE).unwrap();
+    fs::write(root.join("notes"), "initial").unwrap();
+    symlink("calc.rs", root.join("src/link.rs")).unwrap();
+    git(root, &["add", "src", "notes"]);
+    git(root, &["commit", "-qm", "fixture"]);
+    fs::write(root.join("notes"), "unrelated draft").unwrap();
+    tmp
+}
+
+fn command(root: &Path, mode: &str, source: &str) -> Command {
+    let job = json!({"root":root,"goal":"Return 42 and keep assertions intact",
+        "inputs":["src/lib.rs",source],"editable":[source],"entry":"src/lib.rs",
+        "edition":"2024","sandbox":"seccomp_rustc"});
+    let path = root.join("job.json");
+    fs::write(&path, job.to_string()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clavis-repo"));
+    cmd.env("TOKIO_WORKER_THREADS", "2").arg(mode).arg(path);
+    cmd
+}
+
+#[test]
+fn inspection_requires_selected_worktree_and_index_to_match_head() {
+    let tmp = checkout();
+    let root = tmp.path();
+    let inspect = || command(root, "--inspect", "src/calc.rs").output().unwrap();
+    let ok = inspect();
+    assert!(ok.status.success(), "{ok:?}");
+    let info: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(info["type"], "inspection");
+    assert_eq!(info["commit"], git(root, &["rev-parse", "HEAD"]));
+    assert_eq!(info["editable"], json!(["src/calc.rs"]));
+    fs::write(root.join("src/calc.rs"), "// work in progress").unwrap();
+    assert!(!inspect().status.success());
+    git(root, &["add", "src/calc.rs"]);
+    fs::write(root.join("src/calc.rs"), SOURCE).unwrap();
+    let staged = inspect();
+    assert!(!staged.status.success());
+    assert!(String::from_utf8_lossy(&staged.stderr).contains("index differs"));
+}
+
+#[test]
+fn inspection_rejects_untracked_noncanonical_and_linked_files() {
+    let tmp = checkout();
+    let root = tmp.path();
+    fs::write(root.join("other.rs"), SOURCE).unwrap();
+    let reject = |source| {
+        let out = command(root, "--inspect", source).output().unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{source}: {out:?}"
+        );
+    };
+    for source in [
+        "other.rs",
+        "../outside.rs",
+        "src/../src/calc.rs",
+        "src//calc.rs",
+        "src/link.rs",
+        "/etc/hosts",
+        ".git/config",
+    ] {
+        reject(source);
+    }
+    // A substituted parent symlink must fail even when its destination
+    // stays inside the checkout and every selected byte is identical.
+    fs::rename(root.join("src"), root.join("alias")).unwrap();
+    symlink("alias", root.join("src")).unwrap();
+    reject("src/calc.rs");
+}
+
+struct Session {
+    child: Child,
+    out: BufReader<ChildStdout>,
+}
+
+impl Session {
+    fn start(root: &Path) -> Self {
+        Self::spawn(command(root, "--stdio", "src/calc.rs"))
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut host = Self { child, out };
+        host.event("model.request");
+        host
+    }
+
+    fn send(&mut self, msg: Value) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{msg}").unwrap();
+    }
+
+    fn event(&mut self, expected: &str) -> Value {
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], expected, "{event}");
+        event
+    }
+
+    fn step(&mut self, id: &str, tool: &str, arguments: Value) {
+        let plan = json!({"steps":[{"id":id,"tool":tool,"arguments":arguments}]});
+        self.send(
+            json!({"role":"assistant","content":null,"tool_calls":[{"type":"function","id":id,
+            "function":{"name":"submit_plan","arguments":plan.to_string()}}]}),
+        );
+    }
+
+    fn output(&mut self) -> Value {
+        let model = self.event("model.request");
+        let last = model["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "tool");
+        let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["results"][0]["state"], "completed", "{result}");
+        result["results"][0]["output"].clone()
+    }
+
+    fn edit(&mut self, edits: Value) {
+        self.step("read", "read_file", json!({"path":"src/calc.rs"}));
+        assert_eq!(self.output()["text"], SOURCE);
+        self.step("preview", "preview_patch_set", json!({"edits":edits}));
+        let base = self.output()["base"].as_str().unwrap().to_owned();
+        self.step(
+            "apply",
+            "apply_patch_set",
+            json!({"edits":edits,"base":base}),
+        );
+    }
+
+    fn finish(mut self, error: Option<&str>) {
+        // Closing the input ensures an unexpected extra request cannot hang.
+        drop(self.child.stdin.take());
+        let mut extra = String::new();
+        std::io::Read::read_to_string(&mut self.out, &mut extra).unwrap();
+        let result = self.child.wait_with_output().unwrap();
+        assert!(extra.is_empty(), "unexpected host events: {extra}");
+        assert_eq!(result.status.success(), error.is_none(), "{result:?}");
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(message),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+fn edit() -> Value {
+    json!([{"path":"src/calc.rs","old_text":"41","new_text":"42"}])
+}
+
+#[test]
+fn mixed_batch_cannot_alter_a_protected_check() {
+    let tmp = checkout();
+    let mut host = Session::start(tmp.path());
+    let mut edits = edit();
+    edits
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"src/lib.rs","old_text":"42","new_text":"41"}));
+    host.edit(edits);
+    host.finish(Some("edit outside approved file set"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("src/lib.rs")).unwrap(),
+        CHECK
+    );
+}
+
+#[test]
+fn invalid_approval_ticket_cannot_export() {
+    let tmp = checkout();
+    let mut host = Session::start(tmp.path());
+    host.edit(edit());
+    assert_eq!(
+        host.event("approval.request")["action"]["tool"],
+        "apply_patch_set"
+    );
+    host.send(json!({"approve":"wrong-ticket"}));
+    host.finish(Some("host rejected action"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("src/calc.rs")).unwrap(),
+        SOURCE
+    );
+}
+
+fn verified_change(root: &Path) -> Session {
+    let mut host = Session::start(root);
+    host.edit(edit());
+    let patch = host.event("approval.request");
+    assert_eq!(patch["action"]["arguments"]["edits"], edit());
+    assert_eq!(patch["commit"], git(root, &["rev-parse", "HEAD"]));
+    host.send(json!({"approve":patch["ticket"]}));
+    assert_eq!(host.output()["verified"], true);
+    host.step("check", "run_command", json!({"name":"rust_check"}));
+    let check = host.event("approval.request");
+    assert_ne!(patch["ticket"], check["ticket"]);
+    assert_eq!(check["action"]["sandbox"], "seccomp_rustc");
+    assert_eq!(check["action"]["profile"]["check_only"], true);
+    assert_eq!(
+        check["action"]["profile"]["snapshot"],
+        json!(["src/lib.rs", "src/calc.rs"])
+    );
+    host.send(json!({"approve":check["ticket"]}));
+    let receipt = host.output();
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    assert_eq!(receipt["verified"], true);
+    host.send(json!({"role":"assistant","content":"Changed answer to 42. rust_check passed."}));
+    let review = host.event("model.request");
+    assert!(
+        review["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("CLAVIS_GOAL_REVIEW_V1")
+    );
+    host
+}
+
+fn accept(host: &mut Session) {
+    let answer = json!({"decision":"accept","effect":"mutate",
+        "evidence":["1:read","2:preview","3:apply","4:check"],"reason":"The changed constant passes the original check."});
+    host.send(json!({"role":"assistant","content":answer.to_string()}));
+}
+
+#[test]
+#[ignore = "requires rustc and setpriv with --seccomp-filter"]
+fn approved_changes_round_trip_through_git_without_editing_checkout() {
+    let tmp = checkout();
+    let root = tmp.path();
+    let before = git(root, &["diff", "HEAD"]);
+    let mut host = verified_change(root);
+    accept(&mut host);
+    let result = host.event("result");
+    host.finish(None);
+    assert_eq!(result["report"]["status"], "succeeded");
+    assert_eq!(result["changed"], json!(["src/calc.rs"]));
+    assert_eq!(result["commit"], git(root, &["rev-parse", "HEAD"]));
+    assert_eq!(git(root, &["diff", "HEAD"]), before);
+    assert_eq!(git(root, &["diff", "--cached"]), "");
+    fs::write(root.join("change.patch"), result["patch"].as_str().unwrap()).unwrap();
+    git(root, &["apply", "--check", "change.patch"]);
+    git(root, &["apply", "change.patch"]);
+    assert_eq!(
+        fs::read_to_string(root.join("src/calc.rs")).unwrap(),
+        SOURCE.replace("41", "42")
+    );
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), CHECK);
+    assert_eq!(
+        fs::read_to_string(root.join("notes")).unwrap(),
+        "unrelated draft"
+    );
+}
+
+#[test]
+#[ignore = "requires rustc and setpriv with --seccomp-filter"]
+fn newer_commit_invalidates_already_verified_changes() {
+    let tmp = checkout();
+    let mut host = verified_change(tmp.path());
+    git(
+        tmp.path(),
+        &["commit", "--allow-empty", "-qm", "concurrent advance"],
+    );
+    accept(&mut host);
+    host.finish(Some("HEAD changed during task"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("src/calc.rs")).unwrap(),
+        SOURCE
+    );
+}
+
+#[test]
+#[ignore = "requires rustc and setpriv with --seccomp-filter"]
+fn concurrent_user_edit_is_preserved_and_suppresses_export() {
+    let tmp = checkout();
+    let mut host = verified_change(tmp.path());
+    let path = tmp.path().join("src/calc.rs");
+    fs::write(&path, "// concurrent edit").unwrap();
+    accept(&mut host);
+    host.finish(Some("worktree differs from HEAD"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "// concurrent edit");
+}
+
+#[path = "repository/cargo.rs"]
+mod cargo;
+
+#[path = "repository/symbols.rs"]
+mod symbols;
+
+#[path = "repository/semantic.rs"]
+mod semantic;

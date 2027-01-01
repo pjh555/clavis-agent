@@ -1,0 +1,105 @@
+{
+  "port": 8765,
+  "unix_socket": false,
+  "models": {
+    "providers": [
+      {
+        "enabled": false,
+        "model": "replace-with-your-model",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "api_style": "chat",
+        "stream": true,
+        "timeout": 90
+      }
+    ]
+  },
+  "permissions": {
+    "files_read": true,
+    "files_write": true,
+    "native": false,
+    "allow_web": false,
+    "commands": false,
+    "skills": true,
+    "catalog": true
+  },
+  "realtime": {
+    "enabled": true,
+    "port": 8766,
+    "preview": false,
+    "speculative_reply": false,
+    "mandarin": false,
+    "confirm_dates": false,
+    "early_wake": false,
+    "require_wake_word": false,
+    "streaming_tts": false,
+    "streaming_asr": false,
+    "progressive_asr": false
+  },
+  "voice": {
+    "enabled": false,
+    "auto_speak": false,
+    "whisper_model": "",
+    "source": "",
+    "vad_threshold": 500,
+    "vad_silence_ms": 450,
+    "tts_voice": "zh",
+    "wake_word_enabled": false,
+    "wake_word": "你好 Clavis"
+  },
+  "memory": {
+    "enabled": true,
+    "auto_recall": false,
+    "consolidation": false,
+    "semantic_search": false,
+    "vector": {"enabled": false, "auto_recall": false},
+    "max_items": 4,
+    "max_bytes": 2048
+  },
+  "web": {
+    "enabled": false
+  },
+  "mcp": {
+    "enabled": false,
+    "servers": {}
+  },
+  "recovery": {"auto_resume": false},
+  "harness": {
+    "max_rounds": 12,
+    "max_steps": 24,
+    "parallel_reads": 4,
+    "max_replans": 2,
+    "timeout_secs": 180
+  },
+  "context": {
+    "max_bytes": 131072,
+    "history_turns": 8,
+    "compact": true,
+    "model_summary": false,
+    "evidence_recall": false,
+    "summary_rounds": 2,
+    "tool_output_bytes": 16384
+  },
+  "skills": {
+    "enabled": true,
+    "project": true,
+    "user": true,
+    "roots": [],
+    "disabled_names": []
+  },
+  "execution": {
+    "enabled": false,
+    "sandbox": "bubblewrap",
+    "commands": {
+      "ready": {
+        "program": "/usr/bin/grep",
+        "args": [
+          "-Fxq",
+          "ready",
+          "state.txt"
+        ],
+        "timeout_secs": 5,
+        "check_only": true
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+interface:
+  short_description: "按事实整理每周进展、阻塞项与下周计划。"
+policy:
+  allow_implicit_invocation: true

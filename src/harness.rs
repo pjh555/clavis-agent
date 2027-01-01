@@ -1,0 +1,445 @@
+//! Transport-independent SDK. The host can plug in an inference backend and
+//! trusted Rust tools without starting a listener or shelling out to a CLI.
+use crate::{
+    Runtime,
+    domain::{plan, text},
+    protocol::{Feed, Progress},
+    runtime::App,
+    threads::{Submission, Turn},
+    tools::NativeTool,
+};
+use anyhow::{Context, Result, ensure};
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+};
+use tokio::sync::mpsc;
+
+pub struct ModelRequest {
+    pub messages: Vec<Value>,
+    pub functions: Vec<Value>,
+    pub deltas: mpsc::Sender<String>,
+}
+/// Return the assistant message, including any OpenAI-style tool_calls.
+/// The future is dropped on interruption. Do not detach external side effects.
+pub trait Model: Send + Sync {
+    fn complete(&self, request: ModelRequest) -> BoxFuture<'_, Result<Value>>;
+}
+impl<F, Fut> Model for F
+where
+    F: Fn(ModelRequest) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Value>> + Send + 'static,
+{
+    fn complete(&self, request: ModelRequest) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(self(request))
+    }
+}
+
+impl Runtime {
+    /// Stream only to a bounded drain. A proposal has no session, tool
+    /// dispatcher, or authority until the caller validates the complete reply.
+    pub(crate) async fn proposal(
+        &self,
+        prompt: &str,
+        input: &Value,
+        functions: Vec<Value>,
+        max_bytes: usize,
+    ) -> Result<Value> {
+        let work = crate::domain::Work {
+            messages: vec![
+                json!({"role":"system","content":prompt}),
+                json!({"role":"user","content":input.to_string()}),
+            ],
+            ..Default::default()
+        };
+        let messages = crate::context::for_request(&work, &self.config, &functions)?;
+        let (deltas, mut rx) = mpsc::channel(16);
+        let future = self.complete(ModelRequest {
+            messages,
+            functions,
+            deltas,
+        });
+        tokio::pin!(future);
+        let mut bytes = 0;
+        loop {
+            tokio::select! {
+                biased;
+                answer=&mut future=>return answer,
+                Some(delta)=rx.recv()=>{
+                    bytes+=delta.len();
+                    ensure!(bytes<=max_bytes,"oversized proposal stream");
+                }
+            }
+        }
+    }
+
+    /// A single inference boundary for turns, voice previews and team plans.
+    pub(crate) async fn complete(&self, request: ModelRequest) -> Result<Value> {
+        if let Some(model) = &self.model_override {
+            model.complete(request).await
+        } else {
+            self.models
+                .complete(request.messages, request.functions, request.deltas)
+                .await
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Harness(App);
+
+/// A reservation is held until execution finishes or the host drops the run.
+pub struct Run<'a> {
+    rt: &'a Runtime,
+    turn: Turn<'a>,
+}
+impl Run<'_> {
+    pub fn task_id(&self) -> &str {
+        &self.turn.work.task
+    }
+    pub fn session_id(&self) -> &str {
+        &self.turn.work.session
+    }
+    pub async fn execute(self, events: Option<mpsc::Sender<Progress>>) -> Result<Value> {
+        self.rt.drive(self.turn, events).await
+    }
+}
+
+impl Harness {
+    /// The SDK uses a dedicated private directory, with a files/ workspace.
+    pub fn open(
+        state: impl AsRef<Path>,
+        config: Value,
+        tools: Vec<NativeTool>,
+        model: Option<Arc<dyn Model>>,
+    ) -> Result<Self> {
+        let state = state.as_ref();
+        for dir in [state.to_owned(), state.join("files")] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            let metadata = fs::symlink_metadata(&dir)?;
+            ensure!(
+                metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+                "private state and workspace directories required (0700)"
+            );
+        }
+        ensure!(
+            text(&config, "workspace").is_empty(),
+            "embedded mode uses STATE/files"
+        );
+        Ok(Self(Runtime::with_tools(
+            config,
+            state,
+            &state.join("files"),
+            tools,
+            model,
+        )?))
+    }
+    /// Accept a chat message, an explicit plan, or a named tool invocation.
+    pub fn submit(&self, request: Value) -> Result<Run<'_>> {
+        let turn = self.0.request_turn(&request)?;
+        Ok(Run { rt: &self.0, turn })
+    }
+    pub async fn run(&self, request: Value) -> Result<Value> {
+        self.submit(request)?.execute(None).await
+    }
+    /// Execute a bounded, scoped graph of discussion or read-only jobs.
+    pub async fn subagents(&self, request: Value) -> Result<Value> {
+        crate::surfaces::subagents(&self.0, &request).await
+    }
+    /// Sensitive, opt-in review of the exact pending patch. Does not consume approval.
+    pub fn patch_review(&self, task: &str, ticket: &str) -> Result<Value> {
+        self.0.patch_review(task, ticket)
+    }
+    /// Opt-in, bounded reranking. Returns only current records, never model prose.
+    pub async fn semantic_memory(&self, request: Value) -> Result<Value> {
+        crate::memory::semantic_memory(&self.0, &request).await
+    }
+    /// Index a bounded batch or query an existing scoped vector index.
+    pub async fn vector_memory(&self, action: &str, request: Value) -> Result<Value> {
+        crate::memory::vector_memory(&self.0, action, &request).await
+    }
+    /// Start, inspect or review a scoped background consolidation job.
+    pub async fn memory_job(&self, action: &str, request: Value) -> Result<Value> {
+        crate::memory::consolidate(&self.0, action, &request).await
+    }
+    /// Host-managed memory. Callers of the SDK are trusted, as with approval.
+    pub fn memory(&self, action: &str, request: Value) -> Result<Value> {
+        self.0.memory_request(action, &request)
+    }
+    /// Ask for a validated proposal without spawning any children.
+    pub async fn plan_team(&self, request: Value) -> Result<Value> {
+        crate::surfaces::teams::plan_team(&self.0, &request).await
+    }
+    /// Decompose the goal and launch only a fully validated, durable graph.
+    pub async fn auto_team(&self, request: Value) -> Result<Value> {
+        crate::surfaces::teams::auto_team(&self.0, &request).await
+    }
+    /// Submit a durable graph. Optional `subagents[].review` gates a local
+    /// read, a scoped edit or a discussion. It may authorize one alternate session.
+    pub async fn submit_team(&self, request: Value) -> Result<Value> {
+        crate::surfaces::teams::submit_team(&self.0, &request).await
+    }
+    /// Includes candidate replies and verdicts for reviewed nodes. Treat
+    /// these as sensitive even if the reviewer rejected the answer.
+    pub fn team_status(&self, id: &str) -> Result<Value> {
+        crate::surfaces::teams::team_status(&self.0, id)
+    }
+    /// Stop new work and let already admitted children and approvals settle.
+    pub fn pause_team(&self, id: &str) -> Result<Value> {
+        crate::surfaces::teams::pause_team(&self.0, id)
+    }
+    pub async fn resume_team(&self, id: &str) -> Result<Value> {
+        crate::surfaces::teams::resume_team(&self.0, id).await
+    }
+    pub fn cancel_team(&self, id: &str) -> Result<Value> {
+        crate::surfaces::teams::cancel_team(&self.0, id)
+    }
+    /// Admit an autonomous task and acknowledge only after its recovery point exists.
+    pub async fn submit_goal(&self, mut request: Value) -> Result<Value> {
+        ensure!(request.is_object(), "goal must be an object");
+        request["durable"] = json!(true);
+        enqueue(self.0.clone(), request).await
+    }
+    pub fn goals(&self) -> Result<Vec<Value>> {
+        self.0.db.goals("", true)
+    }
+    pub async fn continue_goal(&self, session: &str, task: &str) -> Result<Value> {
+        continue_goal(self.0.clone(), session, task).await
+    }
+    /// Consume one ticket and detach the rest of the turn from the caller.
+    pub async fn approve_background(&self, task: &str, ticket: &str) -> Result<Value> {
+        approve_background(self.0.clone(), task, ticket).await
+    }
+    pub fn teams(&self) -> Result<Value> {
+        crate::surfaces::teams::list_teams(&self.0)
+    }
+    pub fn mcp_sessions(&self) -> Value {
+        self.0.local.mcp_sessions()
+    }
+    pub fn mcp_disconnect(&self, request: Value) -> Result<Value> {
+        self.0.local.mcp_disconnect(&request)
+    }
+    pub async fn refresh_skills(&self) -> Result<Value> {
+        self.0.refresh_skills().await
+    }
+    pub fn skills(&self) -> Result<Vec<Value>> {
+        self.0.skill_catalog(1000)
+    }
+    pub fn tools(&self) -> Result<Vec<Value>> {
+        self.0.available_tools()
+    }
+    pub fn cancel(&self, task: &str) -> Result<bool> {
+        self.0.cancel(task)
+    }
+    pub fn steer(&self, session: &str, task: &str, input: &str) -> Result<()> {
+        self.0
+            .threads
+            .steer(&self.0.db, session, task, input.to_owned())
+    }
+    pub fn pause(&self, session: &str, task: &str) -> Result<()> {
+        self.0.threads.request_pause(session, task)
+    }
+    pub async fn resume(&self, session: &str, task: &str, events: Feed) -> Result<Value> {
+        self.0.resume_paused(session, task, events).await
+    }
+    pub fn pending(&self) -> Result<Vec<Value>> {
+        self.0.db.pending()
+    }
+    pub async fn decide(
+        &self,
+        task: &str,
+        ticket: &str,
+        accept: bool,
+        events: Feed,
+    ) -> Result<Value> {
+        if accept {
+            self.0
+                .drive(self.0.submit(Submission::Approve { task, ticket })?, events)
+                .await
+        } else {
+            self.0.approve(task, ticket, false).await
+        }
+    }
+    pub fn task(&self, task: &str) -> Result<Value> {
+        self.0.task_report(task)
+    }
+    pub fn thread(&self, sid: &str) -> Result<Value> {
+        self.0.db.thread(sid)
+    }
+    pub fn timeline(&self, sid: &str, task: &str, after: i64) -> Result<Vec<Value>> {
+        self.0.db.timeline(sid, task, after)
+    }
+    pub fn recall_history(
+        &self,
+        sid: &str,
+        agent: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<Value>> {
+        self.0.db.recall_history(sid, agent, query, limit)
+    }
+    /// Activate previously scheduled teams on an embedded Tokio runtime.
+    /// Newly submitted automatic teams start the same scheduler on demand.
+    pub fn start_team_scheduler(&self) -> Result<()> {
+        tokio::runtime::Handle::try_current().context("team scheduler requires Tokio")?;
+        ensure!(!self.0.shutdown.is_cancelled(), "team scheduler stopping");
+        crate::surfaces::teams::start_scheduler(&self.0);
+        Ok(())
+    }
+    pub fn shutdown(&self) {
+        self.0.shutdown.cancel();
+    }
+}
+
+impl Runtime {
+    pub(crate) fn patch_review(&self, task: &str, ticket: &str) -> Result<Value> {
+        let w = self.db.review_work(task, ticket)?;
+        let a = w.actions.front().context("empty checkpoint")?;
+        ensure!(
+            matches!(a.name.as_str(), "apply_patch_set" | "apply_patch"),
+            "no pending patch"
+        );
+        self.checked(&w, a)?;
+        Ok(json!({"task_id":task,"tool":a.name,"arguments":a.args}))
+    }
+    pub(crate) async fn resume_paused(
+        &self,
+        session: &str,
+        task: &str,
+        events: Feed,
+    ) -> Result<Value> {
+        ensure!(
+            crate::domain::valid_key(session) && crate::domain::valid_key(task),
+            "session and task required"
+        );
+        let turn = self.submit(Submission::Resume {
+            session,
+            task,
+            workspace: self.local.workspace_id()?,
+        })?;
+        self.drive(turn, events).await
+    }
+    pub(crate) fn request_turn(&self, b: &Value) -> Result<Turn<'_>> {
+        let shapes = ["plan", "message", "name"]
+            .iter()
+            .filter(|key| b.get(**key).is_some())
+            .count();
+        ensure!(shapes == 1, "provide exactly one of message, plan, or name");
+        let actions = if let Some(graph) = b.get("plan") {
+            plan(graph)?
+        } else if b.get("name").is_some() {
+            [crate::domain::Action::parse(b)?].into()
+        } else {
+            Default::default()
+        };
+        self.submit(Submission::Start(Box::new(self.prepare(b, actions)?)))
+    }
+    pub(crate) fn task_report(&self, task: &str) -> Result<Value> {
+        ensure!(crate::domain::valid_key(task), "task id required");
+        let state = self.db.tasks("", task)?.pop().context("task not found")?;
+        let mut report = json!({"ok":true,"task":state,"plan":self.db.plan_reports(task,1)?.pop(),"operations":self.db.ops(task)?});
+        if let Some(goal) = self.db.goals(task, false)?.pop() {
+            report["recovery"] = goal;
+        }
+        Ok(report)
+    }
+}
+
+/// Admission precedes acknowledgement. Ordinary background tasks outlive
+/// the submitting HTTP connection. Durable goals also have recovery points.
+pub(crate) async fn enqueue(app: App, mut request: Value) -> Result<Value> {
+    ensure!(
+        request["message"].is_string(),
+        "background tasks require a message"
+    );
+    if request.get("planning").is_none() {
+        request["planning"] = json!(true);
+    }
+    background(app, Background::New(request)).await
+}
+
+pub(crate) async fn continue_goal(app: App, session: &str, task: &str) -> Result<Value> {
+    ensure!(
+        crate::domain::valid_key(session) && crate::domain::valid_key(task),
+        "session and task required"
+    );
+    background(app, Background::Resume(session.into(), task.into())).await
+}
+pub(crate) async fn approve_background(app: App, task: &str, ticket: &str) -> Result<Value> {
+    ensure!(
+        crate::domain::valid_key(task) && crate::domain::valid_key(ticket),
+        "task and approval required"
+    );
+    background(app, Background::Approve(task.into(), ticket.into())).await
+}
+
+enum Background {
+    New(Value),
+    Resume(String, String),
+    Approve(String, String),
+}
+async fn background(app: App, op: Background) -> Result<Value> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let admission = match op {
+            Background::Approve(task, ticket) => app.submit(Submission::Approve {
+                task: &task,
+                ticket: &ticket,
+            }),
+            Background::New(request) => app.request_turn(&request),
+            Background::Resume(sid, id) => app.local.workspace_id().and_then(|workspace| {
+                app.submit(Submission::Resume {
+                    session: &sid,
+                    task: &id,
+                    workspace,
+                })
+            }),
+        };
+        let turn = match admission {
+            Ok(turn) => turn,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        let ack = json!({"ok":true,"status":"accepted","task_id":turn.work.task,"session_id":turn.work.session});
+        let detached = turn.work.durable.is_some() || turn.approved;
+        if tx.send(Ok(ack)).is_ok() || detached {
+            let _ = app.drive(turn, None).await;
+        }
+    });
+    rx.await.context("background worker stopped")?
+}
+
+impl Runtime {
+    /// Daemon-only startup hook, after listeners have been bound.
+    /// Team timers are authorized by individual persisted team policies.
+    /// The global recovery flag controls independent single-goal restarts.
+    pub async fn resume_recovered(self: &Arc<Self>) -> Result<usize> {
+        crate::surfaces::teams::start_scheduler(self);
+        if self.config["recovery"]["auto_resume"] != true {
+            return Ok(0);
+        }
+        let mut admitted = 0;
+        for goal in self.db.restart_candidates()? {
+            if continue_goal(
+                self.clone(),
+                text(&goal, "session_id"),
+                text(&goal, "task_id"),
+            )
+            .await
+            .is_ok()
+            {
+                admitted += 1;
+            }
+        }
+        Ok(admitted)
+    }
+}
