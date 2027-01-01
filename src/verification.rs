@@ -383,7 +383,7 @@ impl Runtime {
                 return self.audit_end(w, View::BudgetExhausted, Decision::Stop);
             };
             w.rounds += 1;
-            let Some(message) = self.infer(w, feed, messages, vec![], true).await? else {
+            let Some(message) = self.infer(w, feed, messages, vec![], true, true).await? else {
                 return Ok(Decision::Retry);
             };
             let review = serde_json::from_str::<Review>(text(&message, "content"))
@@ -427,7 +427,8 @@ impl Runtime {
                         return self.audit_end(w, View::BudgetExhausted, Decision::Stop);
                     };
                     w.rounds += 1;
-                    let Some(msg) = self.infer(w, feed, messages, vec![], true).await? else {
+                    let Some(msg) = self.infer(w, feed, messages, vec![], true, false).await?
+                    else {
                         return Ok(Decision::Retry);
                     };
                     let corrected = text(&msg, "content");

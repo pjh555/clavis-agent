@@ -293,11 +293,11 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
         ("GET", "/v1/aif/approvals") => {
             Ok(json!({"ok":true,"approvals":rt.threads.pending(db,None)?}))
         }
-        ("POST", "/v1/harness/teams/plan") => crate::surfaces::teams::plan_team(rt, b).await,
-        ("POST", "/v1/harness/teams/auto") => crate::surfaces::teams::auto_team(rt, b).await,
-        ("GET", "/v1/harness/teams") => crate::surfaces::teams::list_teams(rt),
+        ("POST", "/v1/harness/teams/plan") => crate::agent::plan_team(rt, b).await,
+        ("POST", "/v1/harness/teams/auto") => crate::agent::auto_team(rt, b).await,
+        ("GET", "/v1/harness/teams") => crate::agent::list_teams(rt),
         ("GET", "/v1/harness/goals") => Ok(json!({"ok":true,"goals":rt.db.goals("",true)?})),
-        ("POST", "/v1/harness/teams") => crate::surfaces::teams::submit_team(rt, b).await,
+        ("POST", "/v1/harness/teams") => crate::agent::submit_team(rt, b).await,
         ("GET", "/v1/harness/missions") => db.missions(),
         ("POST", "/v1/harness/missions/plan") => rt.mission(b, true).await,
         ("POST", "/v1/harness/missions") => rt.mission(b, false).await,
@@ -352,17 +352,21 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
                 ) => crate::memory::consolidate(rt, action, b).await,
                 ("GET", ["v1", "harness", "missions", id]) => db.mission_status(id),
                 ("POST", ["v1", "harness", "missions", id, op]) => rt.control_mission(id, op, b),
-                ("GET", ["v1", "harness", "teams", id]) => {
-                    crate::surfaces::teams::team_status(rt, id)
-                }
+                ("GET", ["v1", "harness", "teams", id]) => crate::agent::team_status(rt, id),
                 ("POST", ["v1", "harness", "teams", id, "pause"]) => {
-                    crate::surfaces::teams::pause_team(rt, id)
+                    crate::agent::pause_team(rt, id)
+                }
+                ("POST", ["v1", "harness", "teams", id, "memory"]) => {
+                    crate::agent::remember(rt, id, b)
+                }
+                ("POST", ["v1", "harness", "teams", id, "revise"]) => {
+                    crate::agent::revise_team(rt, id, b)
                 }
                 ("POST", ["v1", "harness", "teams", id, "resume"]) => {
-                    crate::surfaces::teams::resume_team(rt, id).await
+                    crate::agent::resume_team(rt, id).await
                 }
                 ("POST", ["v1", "harness", "teams", id, "cancel"]) => {
-                    crate::surfaces::teams::cancel_team(rt, id)
+                    crate::agent::cancel_team(rt, id)
                 }
                 ("GET", ["v1", "harness", "tasks", task]) => rt.task_report(task),
                 ("POST", ["v1", "harness", "tasks", task, "pause"]) => {

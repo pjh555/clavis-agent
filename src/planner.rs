@@ -254,7 +254,8 @@ impl Runtime {
             emit(feed, Progress::Delta(reply.content.clone())).await?;
             return Ok(Some(json!({"role":"assistant","content":reply.content})));
         }
-        self.infer(w, feed, messages, functions, planned).await
+        self.infer(w, feed, messages, functions, planned, false)
+            .await
     }
 
     pub(crate) async fn infer(
@@ -264,13 +265,17 @@ impl Runtime {
         messages: Vec<Value>,
         functions: Vec<Value>,
         planned: bool,
+        review: bool,
     ) -> Result<Option<Value>> {
         let (tx, mut rx) = mpsc::channel(32);
-        let answer = self.complete(ModelRequest {
-            messages,
-            functions,
-            deltas: tx,
-        });
+        let answer = self.complete_as(
+            review,
+            ModelRequest {
+                messages,
+                functions,
+                deltas: tx,
+            },
+        );
         let forward = async {
             while let Some(chunk) = rx.recv().await {
                 if !planned {

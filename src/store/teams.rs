@@ -107,7 +107,7 @@ fn project_attempts(value: &mut Value, history: Vec<Value>) {
     for a in &history {
         rounds += a["usage"]["model_rounds"].as_u64().unwrap_or_default();
         tools += a["usage"]["tool_attempts"].as_u64().unwrap_or_default();
-        reviews += u64::from(!a["review"].is_null());
+        reviews += u64::from(!a["review"].is_null() && a["review"]["backend"] != "contract");
     }
     value["usage"] =
         json!({"model_rounds":rounds+reviews,"tool_attempts":tools,"review_rounds":reviews});
@@ -221,7 +221,7 @@ impl Store {
             Ok(())
         })
     }
-    /// Only the live worker can change a plan. A replacement moves each
+    /// Both controller and worker revisions move each
     /// completed node exactly once, retaining its task, session and evidence.
     /// Readers observe the old or the new graph, never a partial relabeling.
     pub(crate) fn revise_team(
@@ -231,15 +231,34 @@ impl Store {
         request: &Value,
         mapping: Option<&[Option<usize>]>,
     ) -> Result<()> {
+        self.remap_team(team, epoch, request, mapping, false)
+    }
+    pub(crate) fn replace_paused(
+        &self,
+        team: &str,
+        epoch: i64,
+        request: &Value,
+        mapping: &[Option<usize>],
+    ) -> Result<()> {
+        self.remap_team(team, epoch, request, Some(mapping), true)
+    }
+    fn remap_team(
+        &self,
+        team: &str,
+        epoch: i64,
+        request: &Value,
+        mapping: Option<&[Option<usize>]>,
+        paused: bool,
+    ) -> Result<()> {
         let raw = request.to_string();
         ensure!(raw.len() <= 512 * 1024, "team request exceeds 512 KiB");
         self.write(|tx| {
             ensure!(
                 tx.execute(
-                    "UPDATE team_runs SET request=?1
-                WHERE id=?2 AND generation=?3 AND status IN ('running','pausing')
+                    "UPDATE team_runs SET request=?1,generation=generation+?5
+                WHERE id=?2 AND generation=?3 AND ((?5=0 AND status IN ('running','pausing')) OR (?5=1 AND status='paused'))
                 AND (deadline_ms IS NULL OR deadline_ms>?4)",
-                    params![raw, team, epoch, now_ms()]
+                    params![raw, team, epoch, now_ms(),paused]
                 )? == 1,
                 "inactive team revision"
             );
@@ -250,7 +269,7 @@ impl Store {
                 request["jobs"]
                     .as_array()
                     .is_some_and(|j| j.len() == mapping.len())
-                    && (1..=8).contains(&mapping.len()),
+                    && (1..=if paused{24}else{8}).contains(&mapping.len()),
                 "invalid team remapping"
             );
             ensure!(

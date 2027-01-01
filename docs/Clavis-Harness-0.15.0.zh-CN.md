@@ -14,8 +14,8 @@ cargo run --locked --example adaptive_team -- --diagnose-before-edit
 
 | 阶段 | 代码入口 | 约束 |
 | --- | --- | --- |
-| 读取失败 | [任务修订](../src/surfaces/teams/auto/revise.rs) | 只允许修复未开始编辑的前置读取，保留验收条件 |
-| 插入诊断 | [依赖重建](../src/surfaces/teams/auto/revise/repair.rs) | 每次替换至多新增一个独立只读诊断。运行时决定连接关系，模型不提供依赖边 |
+| 读取失败 | [任务修订](../src/agent/auto/revise.rs) | 只允许修复未开始编辑的前置读取，保留验收条件 |
+| 插入诊断 | [依赖重建](../src/agent/auto/revise/repair.rs) | 每次替换至多新增一个独立只读诊断。运行时决定连接关系，模型不提供依赖边 |
 | 停止与恢复 | [恢复验收](../tests/teams/adaptive/repair/diagnostic.rs) | 重启时保留已完成诊断、消耗的名额和成功节点。诊断失败不会再派生诊断 |
 | 写入 | [示例宿主](../examples/adaptive_team/repair.rs) | 宿主只批准示例约定的补丁。修改其他项目时仍须审阅每次请求 |
 

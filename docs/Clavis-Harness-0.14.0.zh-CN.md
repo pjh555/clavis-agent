@@ -13,8 +13,8 @@
 | 能力 | 如何使用 | 主要实现 | 验收边界 |
 | --- | --- | --- | --- |
 | Rust 语义检索 | `clavis-repo --semantic` 或启用 `semantic` 的编程任务 | `src/bin/clavis-repo/index/semantic.rs`、`semantic/lsp.rs`、`semantic/project.rs` | 对选定本地源码调用隔离的 rust-analyzer。重命名只提供预览，不绕过写入审批 |
-| 编辑交叉复核 | 后台编辑节点的 `review` 和 `alternate` | `src/surfaces/teams/review.rs`、`src/store/teams.rs`、`src/tools/orchestrator.rs` | 核对实际写入片段，接替者重读、预览并重新申请批准。已批准的修改保留 |
-| 编辑前重新规划 | `adapt.repair_before_edit` | `src/surfaces/teams/auto/revise/repair.rs` | 只替换阻塞未执行编辑的失败读取，原写入任务和权限保持不变 |
+| 编辑交叉复核 | 后台编辑节点的 `review` 和 `alternate` | `src/agent/review.rs`、`src/store/teams.rs`、`src/tools/orchestrator.rs` | 核对实际写入片段，接替者重读、预览并重新申请批准。已批准的修改保留 |
+| 编辑前重新规划 | `adapt.repair_before_edit` | `src/agent/auto/revise/repair.rs` | 只替换阻塞未执行编辑的失败读取，原写入任务和权限保持不变 |
 | 日期冲突 | `realtime.mandarin` 和 `realtime.confirm_dates` | `src/realtime/dates.rs`、`src/realtime.rs` | 七个相对日期词。发现冲突后暂停派发，等待明确更正。此模式关闭提前生成 |
 
 升级前请停服并备份整个状态目录。SQLite schema 14 增加团队编辑复核所需的临时凭证。新能力由宿主显式启用。编辑复核与动态改派目前分别使用，单张团队图不能同时要求 `review` 和 `adapt`。
@@ -71,7 +71,7 @@ sha256sum -c SHA256SUMS
 
 | 参考位置 | 本版实现 | 取舍 |
 | --- | --- | --- |
-| Codex `agent-graph-store/src/store.rs`，Freefall `brain/recover.py` | `src/surfaces/teams/auto/revise.rs`、`src/store/teams.rs` | 保存节点身份和结果。用失败代码和证据驱动修订，保留原授权边界 |
+| Codex `agent-graph-store/src/store.rs`，Freefall `brain/recover.py` | `src/agent/auto/revise.rs`、`src/store/teams.rs` | 保存节点身份和结果。用失败代码和证据驱动修订，保留原授权边界 |
 | Codex `memories/write/src` 的两阶段流程、`ext/memories/src/local/search.rs` | `src/memory/jobs/`、`src/store/memory/jobs.rs`、`src/memory/semantic.rs` | 以用户原文和候选索引约束模型输出，采用 SQLite 审批和原子提交 |
 | Codex `app-server/src/request_processors/catalog_processor.rs` | `src/skills.rs`、`src/tools/approvals.rs` | 宿主显式刷新，审批绑定到已校验的技能版本 |
 | MCP 会话与通知 | `crates/local/src/mcp/pool.rs`、`rpc.rs`、`http.rs` | 连接按服务、会话和本地连接标识核对，目录过期后重新查询仍需审批 |
@@ -845,7 +845,7 @@ export CLAVIS_SESSION_ID=example-build
 
 ## 多 Agent 执行顺序
 
-`src/surfaces/teams.rs` 在派发前拒绝循环、重复或未知依赖，并校验所有子任务的授权与硬性验收。每个节点使用独立会话，依据 `depends_on` 决定何时运行。独立节点可以并行，失败节点只阻止依赖它的后续节点。上游输出作为不可信文本传递，每条依赖最多 2048 字节，审批票据与工具权限不会沿依赖传递。`result_id` 指向汇总节点。同步入口随请求结束，后台入口支持跨进程恢复。
+`src/agent.rs` 在派发前拒绝循环、重复或未知依赖，并校验所有子任务的授权与硬性验收。每个节点使用独立会话，依据 `depends_on` 决定何时运行。独立节点可以并行，失败节点只阻止依赖它的后续节点。上游输出作为不可信文本传递，每条依赖最多 2048 字节，审批票据与工具权限不会沿依赖传递。`result_id` 指向汇总节点。同步入口随请求结束，后台入口支持跨进程恢复。
 
 ```json
 {

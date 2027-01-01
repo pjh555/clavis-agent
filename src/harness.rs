@@ -49,6 +49,17 @@ impl Runtime {
         functions: Vec<Value>,
         max_bytes: usize,
     ) -> Result<Value> {
+        self.propose_as(prompt, input, functions, max_bytes, false)
+            .await
+    }
+    pub(crate) async fn propose_as(
+        &self,
+        prompt: &str,
+        input: &Value,
+        functions: Vec<Value>,
+        max_bytes: usize,
+        review: bool,
+    ) -> Result<Value> {
         let work = crate::domain::Work {
             messages: vec![
                 json!({"role":"system","content":prompt}),
@@ -58,11 +69,14 @@ impl Runtime {
         };
         let messages = crate::context::for_request(&work, &self.config, &functions)?;
         let (deltas, mut rx) = mpsc::channel(16);
-        let future = self.complete(ModelRequest {
-            messages,
-            functions,
-            deltas,
-        });
+        let future = self.complete_as(
+            review,
+            ModelRequest {
+                messages,
+                functions,
+                deltas,
+            },
+        );
         tokio::pin!(future);
         let mut bytes = 0;
         loop {
@@ -79,6 +93,14 @@ impl Runtime {
 
     /// A single inference boundary for turns, voice previews and team plans.
     pub(crate) async fn complete(&self, request: ModelRequest) -> Result<Value> {
+        self.complete_as(false, request).await
+    }
+    pub(crate) async fn complete_as(&self, review: bool, request: ModelRequest) -> Result<Value> {
+        if review && let Some(reviewer) = &self.reviewer {
+            return reviewer
+                .complete(request.messages, request.functions, request.deltas)
+                .await;
+        }
         if let Some(model) = &self.model_override {
             model.complete(request).await
         } else {
@@ -151,7 +173,7 @@ impl Harness {
     }
     /// Execute a bounded, scoped graph of discussion or read-only jobs.
     pub async fn subagents(&self, request: Value) -> Result<Value> {
-        crate::surfaces::subagents(&self.0, &request).await
+        crate::agent::subagents(&self.0, &request).await
     }
     /// Sensitive, opt-in review of the exact pending patch. Does not consume approval.
     pub fn patch_review(&self, task: &str, ticket: &str) -> Result<Value> {
@@ -175,7 +197,7 @@ impl Harness {
     }
     /// Ask for a validated proposal without spawning any children.
     pub async fn plan_team(&self, request: Value) -> Result<Value> {
-        crate::surfaces::teams::plan_team(&self.0, &request).await
+        crate::agent::plan_team(&self.0, &request).await
     }
     pub async fn plan_mission(&self, input: Value) -> Result<Value> {
         self.0.mission(&input, true).await
@@ -198,27 +220,34 @@ impl Harness {
     }
     /// Decompose the goal and launch only a fully validated, durable graph.
     pub async fn auto_team(&self, request: Value) -> Result<Value> {
-        crate::surfaces::teams::auto_team(&self.0, &request).await
+        crate::agent::auto_team(&self.0, &request).await
     }
     /// Submit a durable graph. Optional `subagents[].review` gates a local
     /// read, a scoped edit or a discussion. It may authorize one alternate session.
     pub async fn submit_team(&self, request: Value) -> Result<Value> {
-        crate::surfaces::teams::submit_team(&self.0, &request).await
+        crate::agent::submit_team(&self.0, &request).await
     }
     /// Includes candidate replies and verdicts for reviewed nodes. Treat
     /// these as sensitive even if the reviewer rejected the answer.
     pub fn team_status(&self, id: &str) -> Result<Value> {
-        crate::surfaces::teams::team_status(&self.0, id)
+        crate::agent::team_status(&self.0, id)
+    }
+    /// Archive or promote the selected outcome with explicit host authorization.
+    pub fn team_memory(&self, id: &str, request: Value) -> Result<Value> {
+        crate::agent::remember(&self.0, id, &request)
+    }
+    pub fn revise_team(&self, id: &str, request: Value) -> Result<Value> {
+        crate::agent::revise_team(&self.0, id, &request)
     }
     /// Stop new work and let already admitted children and approvals settle.
     pub fn pause_team(&self, id: &str) -> Result<Value> {
-        crate::surfaces::teams::pause_team(&self.0, id)
+        crate::agent::pause_team(&self.0, id)
     }
     pub async fn resume_team(&self, id: &str) -> Result<Value> {
-        crate::surfaces::teams::resume_team(&self.0, id).await
+        crate::agent::resume_team(&self.0, id).await
     }
     pub fn cancel_team(&self, id: &str) -> Result<Value> {
-        crate::surfaces::teams::cancel_team(&self.0, id)
+        crate::agent::cancel_team(&self.0, id)
     }
     /// Admit an autonomous task and acknowledge only after its recovery point exists.
     pub async fn submit_goal(&self, mut request: Value) -> Result<Value> {
@@ -237,7 +266,7 @@ impl Harness {
         approve_background(self.0.clone(), task, ticket).await
     }
     pub fn teams(&self) -> Result<Value> {
-        crate::surfaces::teams::list_teams(&self.0)
+        crate::agent::list_teams(&self.0)
     }
     pub fn mcp_sessions(&self) -> Value {
         self.0.local.mcp_sessions()
@@ -309,7 +338,7 @@ impl Harness {
     pub fn start_team_scheduler(&self) -> Result<()> {
         tokio::runtime::Handle::try_current().context("team scheduler requires Tokio")?;
         ensure!(!self.0.shutdown.is_cancelled(), "team scheduler stopping");
-        crate::surfaces::teams::start_scheduler(&self.0);
+        crate::agent::start_scheduler(&self.0);
         Ok(())
     }
     pub fn shutdown(&self) {
@@ -446,7 +475,7 @@ impl Runtime {
     /// Team timers are authorized by individual persisted team policies.
     /// The global recovery flag controls independent single-goal restarts.
     pub async fn resume_recovered(self: &Arc<Self>) -> Result<usize> {
-        crate::surfaces::teams::start_scheduler(self);
+        crate::agent::start_scheduler(self);
         if self.config["recovery"]["auto_resume"] != true {
             return Ok(0);
         }

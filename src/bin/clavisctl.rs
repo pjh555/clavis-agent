@@ -46,6 +46,8 @@ clavisctl team-submit 协作JSON
   team-auto-json 可在角色上设置同一选项。不能与 adapt 同用
   team-submit 与 team-auto-json 的只读团队可设置 "auto_continue":{"delay_ms":60000,"max_resumes":8}
 clavisctl team-status 团队ID
+clavisctl team-memory 团队ID 记忆JSON
+clavisctl team-revise 团队ID 变更JSON
 clavisctl team-pause 团队ID
 clavisctl team-resume 团队ID
 clavisctl team-cancel 团队ID
@@ -259,6 +261,18 @@ fn http_command(args: &[String], session: Option<&str>) -> Result<(String, Optio
             let input: Value = serde_json::from_str(raw)?;
             ensure!(input.is_object(), "expected a team object");
             return Ok(("/v1/harness/teams".into(), Some(input)));
+        }
+        ["team-memory", team, raw] => {
+            return Ok((
+                format!("/v1/harness/teams/{}/memory", id(team)?),
+                Some(serde_json::from_str(raw)?),
+            ));
+        }
+        ["team-revise", team, raw] => {
+            return Ok((
+                format!("/v1/harness/teams/{}/revise", id(team)?),
+                Some(serde_json::from_str(raw)?),
+            ));
         }
         ["team-status", team] => return Ok((format!("/v1/harness/teams/{}", id(team)?), None)),
         [

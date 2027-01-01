@@ -124,6 +124,7 @@ fn context(graph: &Graph, results: &[Value]) -> Vec<Value> {
                 v["answer"] = handoff(&j.id, text(r, "reply"));
             } else if !r.is_null() {
                 v["error_code"] = r["error_code"].clone();
+                v["diagnosis"] = json!(crate::agent::diagnosis::classify(r));
             }
             v
         })

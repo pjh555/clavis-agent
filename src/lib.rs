@@ -1,6 +1,7 @@
 //! Embeddable agent harness. Transports and embedded clients share one runtime.
 #![forbid(unsafe_code)]
 mod advice;
+mod agent;
 mod api;
 mod app_server;
 mod audio;

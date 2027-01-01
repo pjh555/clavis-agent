@@ -321,3 +321,22 @@ impl Store {
         })
     }
 }
+
+impl Store {
+    pub(crate) fn experience(
+        &self,
+        owner: &str,
+        namespace: &str,
+        key: &str,
+        version: &str,
+    ) -> Result<Value> {
+        ensure!(
+            valid_key(key) && valid_key(version),
+            "missing experience reference"
+        );
+        let physical = storage_namespace(owner, namespace)?;
+        let item=self.query("SELECT body FROM memory WHERE ns=? AND key=? AND json_extract(body,'$.version')=? AND (expires=0 OR expires>unixepoch())",params![physical,key,version])?.pop().context("stale or missing experience")?;
+        Self::validate_memory_input(&item)?;
+        Ok(item)
+    }
+}

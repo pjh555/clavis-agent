@@ -159,6 +159,8 @@ fn prepare(rt: &App, agent: &Value, parent: &Scope, goal: &str) -> Result<Value>
     if editing || request.get("required_checks").is_some() {
         rt.prepare(&request, Default::default())?;
     }
+    experience::bind(rt, agent, parent, &mut request)?;
+    request.as_object_mut().unwrap().remove("context");
     Ok(request)
 }
 
@@ -216,15 +218,7 @@ fn jobs(rt: &App, request: &Value, parent: &Scope) -> Result<Vec<Job>> {
     }
     // Reuse the same validation as tool plans for unknown, duplicate, cyclic
     // and forward references. Results always stay in the caller's order.
-    let indices: HashMap<_, _> = jobs
-        .iter()
-        .enumerate()
-        .map(|(i, j)| (j.id.clone(), i))
-        .collect();
-    for step in plan(&json!({"steps":steps}))? {
-        let i = indices[&step.step_id];
-        jobs[i].dependencies = step.depends_on.iter().map(|key| indices[key]).collect();
-    }
+    graph::link(&mut jobs, steps)?;
     Ok(jobs)
 }
 
@@ -259,6 +253,8 @@ async fn execute(
         }
         // Resolve current child settings when the node is ready. Parent and
         // child policies are both checked again at model and tool dispatch.
+        let mut request = request;
+        experience::lookup(rt, parent, &mut request)?;
         let mut work = rt.prepare(&request, Default::default())?;
         work.scope.parent_agent = parent.to_owned();
         rt.scope(&work)?;
@@ -338,6 +334,8 @@ impl Continuation {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Graph {
+    #[serde(default)]
+    goal: String,
     parent: Scope,
     jobs: Vec<Job>,
     width: usize,
@@ -424,6 +422,7 @@ fn compile(rt: &App, b: &Value) -> Result<Graph> {
         .transpose()?;
 
     Ok(Graph {
+        goal: text(b, "goal").to_owned(),
         parent,
         jobs,
         width,
@@ -595,8 +594,17 @@ fn report(jobs: &[Job], selected: Option<usize>, mut results: Vec<Value>) -> Val
     let mut tools = 0;
     let mut reviews = 0;
     for (job, reply) in jobs.iter().zip(&mut results) {
+        if let Some(kind) = diagnosis::classify(reply) {
+            reply["diagnosis"] = json!(kind);
+        }
         reply["id"] = json!(job.id);
         reply["name"] = job.name.clone();
+        reply["depends_on"] = json!(
+            job.dependencies
+                .iter()
+                .map(|d| &jobs[*d].id)
+                .collect::<Vec<_>>()
+        );
         rounds += reply["usage"]["model_rounds"].as_u64().unwrap_or_default();
         reviews += reply["usage"]["review_rounds"].as_u64().unwrap_or_default();
         tools += reply["usage"]["tool_attempts"].as_u64().unwrap_or_default();
@@ -617,6 +625,11 @@ fn report(jobs: &[Job], selected: Option<usize>, mut results: Vec<Value>) -> Val
     answer
 }
 
+mod diagnosis;
+mod experience;
+mod graph;
+pub(crate) use experience::remember;
+pub(crate) use graph::revise_team;
 mod auto;
 mod review;
 pub(crate) use auto::{auto_team, plan_team};

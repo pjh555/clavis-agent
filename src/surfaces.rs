@@ -7,9 +7,6 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-pub(crate) mod teams;
-pub(crate) use teams::subagents;
-
 pub async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<Value> {
     let db = &rt.db;
     match (m, path) {
@@ -149,7 +146,7 @@ pub async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Res
             let key = id();
             mutate_agent(rt, &key, "create", b)
         }
-        ("POST", "/v1/agent/subagents") => subagents(rt, b).await,
+        ("POST", "/v1/agent/subagents") => crate::agent::subagents(rt, b).await,
         ("POST", "/v1/translate")
         | ("POST", "/v1/text/analyze")
         | ("POST", "/v1/writing/assist")
