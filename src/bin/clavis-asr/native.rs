@@ -76,41 +76,49 @@ pub(super) struct Model {
     free_stream: Destroy,
 }
 
+macro_rules! load {
+    ($lib:expr,$name:literal,$ty:ty) => {{
+        let p = libc::dlsym($lib, $name.as_ptr());
+        ensure!(!p.is_null(), "incomplete Sherpa-ONNX library");
+        // SAFETY: symbols and C signatures are paired explicitly
+        // below against the pinned API. This target uses POSIX dlsym.
+        std::mem::transmute::<*mut c_void, $ty>(p)
+    }};
+}
+
+fn library(path: &Path) -> Result<*mut c_void> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: this dedicated process loads exactly one trusted, absolute
+    // library path. Keep it mapped until process exit so function pointers
+    // and ONNX's process-level cleanup callbacks remain valid.
+    unsafe {
+        let lib = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        ensure!(!lib.is_null(), "failed to load Sherpa-ONNX");
+        let version = load!(lib, c"SherpaOnnxGetVersionStr", StringFn)();
+        let revision = load!(lib, c"SherpaOnnxGetGitSha1", StringFn)();
+        ensure!(
+            !version.is_null()
+                && !revision.is_null()
+                && CStr::from_ptr(version).to_bytes() == b"2.0.4"
+                && CStr::from_ptr(revision).to_bytes().starts_with(b"fc437bea"),
+            "expected Sherpa-ONNX 2.0.4 (fc437bea)"
+        );
+        Ok(lib)
+    }
+}
 impl Model {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: this dedicated process loads exactly one trusted, absolute
-        // library path. Keep it mapped until process exit so function pointers
-        // and ONNX's process-level cleanup callbacks remain valid.
+        let lib = library(path)?;
+        // SAFETY: function types and the pinned ABI are checked in library().
         unsafe {
-            let lib = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-            ensure!(!lib.is_null(), "failed to load Sherpa-ONNX");
-            macro_rules! load {
-                ($name:literal,$ty:ty) => {{
-                    let p = libc::dlsym(lib, $name.as_ptr());
-                    ensure!(!p.is_null(), "incomplete Sherpa-ONNX library");
-                    // SAFETY: symbols and C signatures are paired explicitly
-                    // below against the pinned API. This target uses POSIX dlsym.
-                    std::mem::transmute::<*mut c_void, $ty>(p)
-                }};
-            }
-            let version = load!(c"SherpaOnnxGetVersionStr", StringFn)();
-            let revision = load!(c"SherpaOnnxGetGitSha1", StringFn)();
-            ensure!(
-                !version.is_null()
-                    && !revision.is_null()
-                    && CStr::from_ptr(version).to_bytes() == b"2.0.4"
-                    && CStr::from_ptr(revision).to_bytes().starts_with(b"fc437bea"),
-                "expected Sherpa-ONNX 2.0.4 (fc437bea)"
-            );
-            let create = load!(c"SherpaOnnxCreateOfflineRecognizer", Create);
-            let destroy = load!(c"SherpaOnnxDestroyOfflineRecognizer", Destroy);
-            let stream = load!(c"SherpaOnnxCreateOfflineStream", Stream);
-            let accept = load!(c"SherpaOnnxAcceptWaveformOffline", Accept);
-            let decode = load!(c"SherpaOnnxDecodeOfflineStream", Decode);
-            let json = load!(c"SherpaOnnxGetOfflineStreamResultAsJson", Json);
-            let free_json = load!(c"SherpaOnnxDestroyOfflineStreamResultJson", FreeJson);
-            let free_stream = load!(c"SherpaOnnxDestroyOfflineStream", Destroy);
+            let create = load!(lib, c"SherpaOnnxCreateOfflineRecognizer", Create);
+            let destroy = load!(lib, c"SherpaOnnxDestroyOfflineRecognizer", Destroy);
+            let stream = load!(lib, c"SherpaOnnxCreateOfflineStream", Stream);
+            let accept = load!(lib, c"SherpaOnnxAcceptWaveformOffline", Accept);
+            let decode = load!(lib, c"SherpaOnnxDecodeOfflineStream", Decode);
+            let json = load!(lib, c"SherpaOnnxGetOfflineStreamResultAsJson", Json);
+            let free_json = load!(lib, c"SherpaOnnxDestroyOfflineStreamResultJson", FreeJson);
+            let free_stream = load!(lib, c"SherpaOnnxDestroyOfflineStream", Destroy);
             let handle = create(&CONFIG);
             ensure!(!handle.is_null(), "failed to create offline recognizer");
             Ok(Self {
@@ -161,4 +169,94 @@ impl Drop for Model {
         // SAFETY: open returned a non-null owned recognizer, never shared.
         unsafe { (self.destroy)(self.handle) };
     }
+}
+
+// SherpaOnnxOfflineTtsConfig v2.0.4. Unused model configurations are zeroed.
+#[repr(C)]
+struct TtsConfig {
+    model: *const c_char,
+    lexicon: *const c_char,
+    tokens: *const c_char,
+    data: *const c_char,
+    noise: f32,
+    width: f32,
+    length: f32,
+    dict: *const c_char,
+    threads: i32,
+    debug: i32,
+    provider: *const c_char,
+    other: [u8; 352],
+    fsts: *const c_char,
+    sentences: i32,
+    fars: *const c_char,
+    silence: f32,
+}
+#[repr(C)]
+struct Audio {
+    samples: *const f32,
+    n: i32,
+    rate: i32,
+}
+const _: () = {
+    assert!(size_of::<TtsConfig>() == 456 && offset_of!(TtsConfig, threads) == 56);
+    assert!(offset_of!(TtsConfig, provider) == 64 && offset_of!(TtsConfig, fsts) == 424);
+    assert!(offset_of!(TtsConfig, silence) == 448 && size_of::<Audio>() == 16);
+};
+pub(super) fn speak(path: &Path, text: &str) -> Result<Vec<u8>> {
+    type Init = unsafe extern "C" fn(*const TtsConfig) -> Handle;
+    type Generate = unsafe extern "C" fn(Handle, *const c_char, i32, f32) -> *const Audio;
+    type Free = unsafe extern "C" fn(*const Audio);
+    let lib = library(path)?;
+    let text = CString::new(text)?;
+    // SAFETY: null is valid for all unused pointers in this C configuration.
+    let mut cfg: TtsConfig = unsafe { std::mem::zeroed() };
+    cfg.model = c"vits-aishell3.onnx".as_ptr();
+    cfg.lexicon = c"lexicon.txt".as_ptr();
+    cfg.tokens = c"tokens.txt".as_ptr();
+    cfg.provider = c"cpu".as_ptr();
+    cfg.threads = 2;
+    cfg.sentences = 1;
+    cfg.noise = 0.667;
+    cfg.width = 0.8;
+    cfg.length = 1.;
+    cfg.silence = 1.;
+    cfg.fsts = c"phone.fst,date.fst,number.fst".as_ptr();
+    // SAFETY: all symbols use the pinned ABI. Copy samples while the audio
+    // and its owning synthesizer are alive. Never retain a native pointer.
+    let (samples, rate) = unsafe {
+        let init = load!(lib, c"SherpaOnnxCreateOfflineTts", Init);
+        let generate = load!(lib, c"SherpaOnnxOfflineTtsGenerate", Generate);
+        let free = load!(lib, c"SherpaOnnxDestroyOfflineTtsGeneratedAudio", Free);
+        let destroy = load!(lib, c"SherpaOnnxDestroyOfflineTts", Destroy);
+        let engine = init(&cfg);
+        ensure!(!engine.is_null(), "VITS initialization failed");
+        let raw = generate(engine, text.as_ptr(), 0, 1.);
+        let result = raw.as_ref().and_then(|a| {
+            if a.samples.is_null()
+                || !(8000..=48000).contains(&a.rate)
+                || !(1..=90 * a.rate).contains(&a.n)
+            {
+                return None;
+            }
+            Some((
+                std::slice::from_raw_parts(a.samples, a.n as usize).to_vec(),
+                a.rate as usize,
+            ))
+        });
+        if !raw.is_null() {
+            free(raw)
+        }
+        destroy(engine);
+        result.context("VITS invalid output")?
+    };
+    let count = samples.len() * 24000 / rate;
+    let mut pcm = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        let k = i * rate / 24000;
+        let t = (i * rate % 24000) as f32 / 24000.;
+        let x = samples[k] * (1. - t) + samples[(k + 1).min(samples.len() - 1)] * t;
+        ensure!(x.is_finite(), "nonfinite audio");
+        pcm.extend(((x.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+    }
+    Ok(pcm)
 }

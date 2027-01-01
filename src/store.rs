@@ -12,6 +12,7 @@ use tokio::sync::watch;
 pub(crate) mod goals;
 mod history;
 mod memory;
+pub(crate) mod schedule;
 pub(crate) mod teams;
 mod threads;
 
@@ -41,13 +42,13 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 14, "unsupported database version {version}");
+        ensure!(version <= 15, "unsupported database version {version}");
         db.execute_batch(concat!(
             include_str!("schema.sql"),
             "\n",
             include_str!("store/memory/jobs.sql"),
             include_str!("store/memory/vectors.sql"),
-            "\nPRAGMA user_version=14; COMMIT;"
+            "\nPRAGMA user_version=15; COMMIT;"
         ))?;
         let store = Self {
             conn: Mutex::new(db),
@@ -124,6 +125,9 @@ impl Store {
         )
     }
     pub fn begin(&self, w: &Work) -> Result<()> {
+        self.begin_with(w, None)
+    }
+    fn begin_with(&self, w: &Work, job: Option<&schedule::Job>) -> Result<()> {
         self.write(|tx| {
             expire_approvals(tx)?;
             ensure!(
@@ -143,7 +147,9 @@ impl Store {
                 ],
             )?;
             memory::track(tx,w)?;
-            goals::begin(tx,w)
+            goals::begin(tx,w)?;
+            if let Some(job)=job{job.insert(tx,w)?;}
+            Ok(())
         })
     }
     #[cfg(test)]
@@ -217,10 +223,12 @@ impl Store {
     ) -> Result<Work> {
         self.write(|tx|{
             if let Some(generation)=expected {
-                ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM goal_runs WHERE task=? AND generation=? AND phase IN ('slice','restart','shutdown'))",params![task,generation],|r|r.get::<_,bool>(0))?,"stale recovery candidate");
+                ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM goal_runs WHERE task=? AND generation=? AND phase IN ('queued','slice','restart','shutdown'))",params![task,generation],|r|r.get::<_,bool>(0))?,"stale recovery candidate");
             }
+            schedule::authorize(tx,task,expected.is_some())?;
             let (agent,saved):(String,String)=tx.query_row("SELECT agent,checkpoint FROM tasks WHERE id=? AND sid=? AND status='paused' AND approval IS NULL",[task,session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("paused goal not found")?;
             let (bound,mut w):((u64,u64),Work)=serde_json::from_str(&saved)?;
+            if let Some(d)=&mut w.durable && d.fast_prompt.is_some() && tx.execute("UPDATE scheduled SET route='slow',reason='expired' WHERE task=? AND (SELECT ts FROM tasks WHERE id=task)<unixepoch()-30",[task])?>0{d.fast_prompt=None;}
             ensure!(bound==workspace,"workspace changed, cannot resume");
             ensure!(w.session==session && w.task==task && w.scope.agent==agent && w.approval_revision.is_none() && w.workflow.as_ref().is_some_and(|f|f.autonomous),"invalid pause checkpoint");
             ensure!(tx.execute("UPDATE tasks SET status='running',checkpoint=NULL WHERE id=? AND status='paused'",[task])?==1,"stale pause");

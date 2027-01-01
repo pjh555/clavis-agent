@@ -18,12 +18,27 @@ mod wire;
 fn run() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::io::{self, Read, Write};
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let vits = args.peek().is_some_and(|v| v == "--vits");
+    if vits {
+        args.next();
+    }
     let library = std::path::PathBuf::from(args.next().context("missing library")?);
     ensure!(
         args.next().is_none() && library.is_absolute(),
         "invalid library"
     );
+    if vits {
+        let mut text = String::new();
+        io::stdin().take(8193).read_to_string(&mut text)?;
+        ensure!(
+            !text.is_empty() && text.len() <= 8192,
+            "invalid speech input"
+        );
+        return io::stdout()
+            .write_all(&native::speak(&library, &text)?)
+            .map_err(Into::into);
+    }
     let mut model = native::Model::open(&library)?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

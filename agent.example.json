@@ -76,6 +76,7 @@
     "servers": {}
   },
   "recovery": {"auto_resume": false},
+  "scheduler": {"enabled": false, "parallel": 2, "voice_tools": []},
   "harness": {
     "update_plan": false,
     "max_rounds": 12,

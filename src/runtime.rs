@@ -56,6 +56,7 @@ impl Runtime {
         crate::context::validate_config(&cfg)?;
         crate::memory::validate_config(&cfg)?;
         crate::realtime::validate_config(&cfg)?;
+        let slots = crate::store::schedule::capacity(&cfg)?;
         if let Some(recovery) = cfg.get("recovery") {
             ensure!(
                 recovery.is_object() && recovery.get("auto_resume").is_none_or(Value::is_boolean),
@@ -88,7 +89,7 @@ impl Runtime {
             encoder: crate::memory::Encoder::load(&cfg)?,
             config: cfg,
             tools,
-            threads: ThreadManager::default(),
+            threads: ThreadManager::with_slots(slots),
             teams: Default::default(),
             team_planners: Semaphore::new(4),
             memory_searches: Semaphore::new(4),

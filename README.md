@@ -1,6 +1,10 @@
-# Clavis Agent Harness 0.18.0
+# Clavis Agent Harness 0.19.0
 
 一个可嵌入的 Rust Agent 运行时，面向工具调用、目标规划和实时语音协作。宿主可直接链接 `clavis_agent`，也可以启动本地守护进程，通过 HTTP、SSE、App Server 或全双工 WebSocket 调用同一套执行逻辑。运行时不依赖窗口、屏幕、键鼠或 UI 树。
+
+## 0.19 本地 CPU 语音和全局调度
+
+Linux x86_64 可通过 Paraformer 和 VITS 在本地完成识别与合成。新增 `clavisctl schedule`、`queue` 和 `voice-live --schedule`，支持优先级、任务依赖、分片续跑与跨连接结果播报。模型文件和运行库需单独配置。详见[部署、协议和源码对照](docs/Clavis-Harness-0.19.0.zh-CN.md)。
 
 ## 0.18 本地语音和持续执行
 
@@ -170,6 +174,7 @@ agent_pid=$!
 - [自动团队规划](docs/auto-teams.md) · [可控长期记忆](docs/memory.md) · [音频设备](docs/devices.md) · [双工基准](docs/benchmark.md)
 - [持久化任务和重启恢复](docs/durable.md) · [自主编程与验收](docs/coding.md) · [多 Agent 编排](docs/teams.md)
 - [标准 Skills 与资源](docs/skills.md) · [MCP 服务](docs/mcp.md) · [受控进程与精确补丁](docs/execution.md)
+- [0.19 CPU 语音、持久队列与跨会话反馈](docs/Clavis-Harness-0.19.0.zh-CN.md)
 - [0.18 本地全双工语音、并发任务与持久执行](docs/Clavis-Harness-0.18.0.zh-CN.md)
 - [0.17 原生语音与自动任务路由](docs/Clavis-Harness-0.17.0.zh-CN.md) · [0.16 规划、MCP 与技能](docs/Clavis-Harness-0.16.0.zh-CN.md)
 - [0.15 源码与协议变动](docs/Clavis-Harness-0.15.0.zh-CN.md) · [0.14 架构和协议基线](docs/Clavis-Harness-0.14.0.zh-CN.md)
@@ -177,4 +182,4 @@ agent_pid=$!
 - [模型协议与路由](crates/model/README.md) · [双工、语音、任务委托](docs/realtime.md)
 - [上下文和持久化](docs/context.md) · [验证记录](docs/validation.md)
 
-升级 0.1 至 0.14 的实例前请停服并备份整个状态目录。0.15 至 0.18 沿用 0.14 的 SQLite schema 14，更早的版本首次启动时自动迁移。请使用升级前的备份回退。0.1 与 0.2 的旧文件操作票据需重新审批，0.3 至 0.14 的同工作区文件票据可在有效期内继续使用。旧版未绑定命名空间的记忆写入需要重新确认。守护进程面向单用户本机环境，状态目录和凭据必须保持私有。会话间共用文件工作区。第三方进程和原生回调需要宿主信任。
+升级到 0.19 前请停服并备份整个状态目录。0.19 会自动迁移到 SQLite schema 15。0.15 至 0.18 沿用 0.14 的 SQLite schema 14，更早的版本首次启动时自动迁移。请使用升级前的备份回退。0.1 与 0.2 的旧文件操作票据需重新审批，0.3 至 0.14 的同工作区文件票据可在有效期内继续使用。旧版未绑定命名空间的记忆写入需要重新确认。守护进程面向单用户本机环境，状态目录和凭据必须保持私有。会话间共用文件工作区。第三方进程和原生回调需要宿主信任。

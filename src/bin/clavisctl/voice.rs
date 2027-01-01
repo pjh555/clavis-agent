@@ -63,7 +63,7 @@ pub(super) async fn run(cfg: ClientConfig) -> Result<()> {
         !io::stdin().is_terminal() && !io::stdout().is_terminal(),
         "pipe 16 kHz mono PCM16LE to stdin and redirect 24 kHz mono PCM16LE from stdout"
     );
-    let mut socket = open(cfg).await?;
+    let mut socket = open(cfg, false).await?;
     let mut input = capture();
     let (output, drained) = playback();
     let mut generation = CancellationToken::new();
@@ -152,7 +152,7 @@ fn decode_event(raw: &str) -> Result<Value> {
 
 // A physical input may open only after the authenticated daemon accepts
 // the requested PCM format and discussion-only session.
-async fn open(cfg: ClientConfig) -> Result<LiveSocket> {
+async fn open(cfg: ClientConfig, schedule: bool) -> Result<LiveSocket> {
     let (mut socket, ready) = connect_live(cfg).await?;
     let transcriber = ready["voice_transcriber"].as_str().unwrap_or("vosk");
     ensure!(
@@ -184,6 +184,13 @@ async fn open(cfg: ClientConfig) -> Result<LiveSocket> {
         {
             start["speculative_reply"] = json!(true);
         }
+    }
+    if schedule {
+        ensure!(
+            transcriber == "paraformer",
+            "--schedule needs local Paraformer"
+        );
+        start = json!({"type":"audio.start","source":"pcm","transcriber":transcriber,"output":"pcm","streaming_tts":true,"schedule_voice":true});
     }
     timeout(
         Duration::from_secs(5),

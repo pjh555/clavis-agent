@@ -166,3 +166,22 @@ BEGIN SELECT raise(ABORT,'task is held by an unfinished team'); END;
 -- Scope now records independent memory consent. Do not let older daemons
 -- resume these snapshots without enforcing the new constraints.
 -- Store::open appends memory job and vector migrations and commits the entire schema together.
+
+-- Task and checkpoint creation, finish and the notification are atomic.
+CREATE TABLE IF NOT EXISTS scheduled(
+    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    priority INTEGER NOT NULL, due INTEGER NOT NULL, deps TEXT NOT NULL,
+    notify INTEGER NOT NULL, route TEXT NOT NULL, reason TEXT NOT NULL,
+    last_run INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS speech_inbox(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT UNIQUE NOT NULL REFERENCES scheduled(task) ON DELETE CASCADE,
+    outcome TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE TRIGGER IF NOT EXISTS schedule_finish AFTER UPDATE OF status ON tasks
+WHEN NEW.status NOT IN ('paused','running','waiting_approval') AND
+    EXISTS(SELECT 1 FROM scheduled WHERE task=NEW.id AND notify=1)
+BEGIN
+    INSERT OR IGNORE INTO speech_inbox(task,outcome) VALUES(NEW.id,NEW.status);
+END;

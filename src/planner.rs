@@ -36,7 +36,20 @@ impl Runtime {
     ) -> Result<Next> {
         ensure!(w.rounds < limits.max_rounds, "model round budget exhausted");
         let planned = w.workflow.as_ref().is_some_and(|flow| flow.autonomous);
-        let Some(msg) = self.sample(w, feed, planned, limits).await? else {
+        // A single exact, stateless read may skip the initial LLM proposal.
+        // Never skip scope, dispatch, evidence verification or retry budgets.
+        let fast = w
+            .durable
+            .as_mut()
+            .and_then(|d| d.fast_prompt.take())
+            .filter(|p| planned && *p == w.prompt && w.rounds == 0 && w.executed == 0)
+            .and_then(|p| direct_action(&p));
+        let msg = if let Some(action) = fast {
+            let proposal = json!({"steps":[{"id":"observe","tool":action["name"],"arguments":{}}]});
+            json!({"role":"assistant","content":null,"tool_calls":[{"type":"function","id":id(),"function":{"name":"submit_plan","arguments":proposal.to_string()}}]})
+        } else if let Some(msg) = self.sample(w, feed, planned, limits).await? {
+            msg
+        } else {
             return Ok(Next::Replan);
         };
         ensure!(

@@ -72,7 +72,11 @@ async fn model(Json(b): Json<Value>) -> Json<Value> {
     }
     if b["tools"][0]["function"]["name"] == "submit_plan" {
         let response = if last["role"] == "tool" {
-            assert_eq!(last["tool_call_id"], "p1");
+            let messages = b["messages"].as_array().unwrap();
+            assert_eq!(
+                last["tool_call_id"],
+                messages[messages.len() - 2]["tool_calls"][0]["id"]
+            );
             let report: Value = serde_json::from_str(content).unwrap();
             assert_eq!(report["completed"], true);
             assert_eq!(report["results"][0]["state"], "completed");

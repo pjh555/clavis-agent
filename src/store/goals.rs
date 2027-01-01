@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Durable {
     pub(crate) workspace: (u64, u64),
     #[serde(default)]
+    pub(crate) fast_prompt: Option<String>,
+    #[serde(default)]
     pub(crate) auto_resume_slices: bool,
     pub(crate) yield_after_steps: Option<usize>,
     pub(crate) limits: Limits,
@@ -48,6 +50,7 @@ impl Durable {
             "automatic slices require yield_after_steps and host recovery"
         );
         Ok(Some(Self {
+            fast_prompt: None,
             auto_resume_slices,
             workspace: rt.local.workspace_id()?,
             yield_after_steps: slice.map(|n| n as usize),
@@ -76,7 +79,7 @@ impl Runtime {
     }
 }
 
-fn save(tx: &Transaction<'_>, w: &Work, phase: &str, pause: bool) -> Result<()> {
+pub(super) fn save(tx: &Transaction<'_>, w: &Work, phase: &str, pause: bool) -> Result<()> {
     let meta = w.durable.as_ref().context("missing durable job")?;
     ensure!(
         w.approval_revision.is_none() && w.workflow.as_ref().is_some_and(|f| f.autonomous),
@@ -157,7 +160,7 @@ pub(super) fn recover(tx: &Transaction<'_>, task: &str, reason: &str) -> Result<
         // and paused status. Other manually suspended goals retain their reason.
         tx.execute(
             "UPDATE goal_runs SET phase=?1 WHERE (?2='' OR task=?2)
-            AND phase NOT IN ('manual','slice','restart','shutdown')
+            AND phase NOT IN ('queued','manual','slice','restart','shutdown')
             AND task IN (SELECT id FROM tasks WHERE status='paused')",
             [reason, task],
         )?;
@@ -193,7 +196,7 @@ impl Store {
     pub(crate) fn restart_candidates(&self, after: i64) -> Result<Vec<Value>> {
         self.query("SELECT json_object('task_id',t.id,'session_id',t.sid,'generation',g.generation,'cursor',g.rowid)
             FROM goal_runs g JOIN tasks t ON t.id=g.task
-            WHERE g.rowid>? AND t.status='paused' AND t.checkpoint IS NOT NULL AND t.approval IS NULL
+            WHERE g.rowid>? AND NOT EXISTS(SELECT 1 FROM scheduled WHERE task=t.id) AND t.status='paused' AND t.checkpoint IS NOT NULL AND t.approval IS NULL
             AND (g.phase IN ('restart','shutdown') OR (g.phase='slice' AND json_extract(t.checkpoint,'$[1].durable.auto_resume_slices')=1))
             ORDER BY g.rowid LIMIT 16",[after])
     }

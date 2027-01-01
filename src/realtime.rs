@@ -5,6 +5,7 @@ mod codec;
 mod context;
 mod dates;
 mod delegate;
+mod feedback;
 mod mandarin;
 mod native;
 mod offline;
@@ -16,6 +17,7 @@ mod resident;
 mod speech;
 mod transport;
 mod turn;
+mod vits;
 mod vosk;
 
 use crate::{
@@ -112,7 +114,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<()> {
     if cfg["realtime"]["streaming_asr"] == true {
         vosk::Endpoint::load(&cfg["voice"])?;
     }
-    if cfg["realtime"]["streaming_tts"] == true {
+    if cfg["realtime"]["streaming_tts"] == true || cfg["voice"]["tts"]["engine"] == "vits" {
         codec::Synthesizer::load(&cfg["voice"])?;
     }
     Ok(())
@@ -197,6 +199,7 @@ struct Session {
     utterance: u64,
     topics: context::Topics,
     delegate: delegate::Delegate,
+    feedback: feedback::Feedback,
 }
 impl Session {
     fn new(app: App, socket: WebSocket) -> Self {
@@ -229,6 +232,7 @@ impl Session {
             utterance: 0,
             topics: context::Topics::default(),
             delegate: delegate::Delegate::default(),
+            feedback: Default::default(),
         }
     }
     async fn close(&mut self) {
@@ -282,6 +286,7 @@ impl Session {
         Ok(())
     }
     async fn stop_all(&mut self) -> Result<()> {
+        self.feedback.enabled = false;
         self.interrupt(true).await?;
         // Discard partial local capture and queued microphone results from
         // before an explicit stop, while keeping the listening mode enabled.
@@ -313,10 +318,13 @@ impl Session {
             "progressive_asr_available":self.app.config["realtime"]["progressive_asr"]==true,
             "speculative_reply_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["speculative_reply"]==true,
             "native_available":self.app.config["voice"]["native"]["enabled"]==true,
-            "capabilities":["steer","speech","pcm16le","context","task.list","task.delegate","playback.stop","speech.steer"]}))
+            "capabilities":["feedback.subscribe","steer","speech","pcm16le","context","task.list","task.delegate","playback.stop","speech.steer"]}))
             .await?;
+        let mut timer = tokio::time::interval(Duration::from_millis(750));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let outcome = tokio::select! {
+                _=timer.tick(),if self.feedback.enabled=>self.offer_feedback().await,
                 _ = self.app.shutdown.cancelled() => break,
                 _ = self.dates.expiry() => { self.dates.expire(); continue; },
                 frame = self.socket.recv() => match frame {
@@ -405,14 +413,19 @@ impl Session {
         if self.playback.is_cancelled()
             && match &event {
                 TurnEvent::Speaking(..) | TurnEvent::Pcm(..) => true,
-                TurnEvent::Wire(v) => v["type"] == "playback.finished",
+                TurnEvent::Wire(v) => {
+                    v["type"] == "playback.finished" || v["type"] == "feedback.ready"
+                }
                 TurnEvent::Done => false,
             }
         {
             return Ok(());
         }
         let packet = match event {
-            TurnEvent::Wire(v) => v,
+            TurnEvent::Wire(v) => {
+                self.feedback_packet(&v)?;
+                v
+            }
             TurnEvent::Speaking(phrase, format, stop) => {
                 if stop.is_cancelled() {
                     return Ok(());
@@ -615,6 +628,19 @@ impl Session {
         match intent {
             Intent::Request => {
                 let mut request = self.audio_options.clone();
+                if self.audio_options["schedule_voice"] == true {
+                    let words = accepted.as_str().unwrap_or_default().trim();
+                    if let Some(task) = words
+                        .strip_prefix("后台执行")
+                        .or_else(|| words.strip_prefix("请在后台"))
+                        .or_else(|| words.strip_prefix("run in background "))
+                    {
+                        let mut ack=self.app.schedule(&json!({"message":task.trim(),"schedule":{"notify":true},"allowed_tools":self.app.config["scheduler"]["voice_tools"]}))?;
+                        ack["type"] = json!("task.scheduled");
+                        return self.send(ack).await;
+                    }
+                    request["discussion_only"] = json!(true);
+                }
                 // Spoken text cannot invoke the explicit /tool shortcut.
                 request["force_model"] = json!(true);
                 request["text"] = accepted;
@@ -725,6 +751,30 @@ impl Session {
         Ok(())
     }
     fn validate_input(&self, c: &Value) -> Result<()> {
+        if c["schedule_voice"] == true {
+            let scope = &self.app.config["scheduler"]["voice_tools"];
+            ensure!(
+                crate::store::schedule::capacity(&self.app.config)? > 0
+                    && scope.as_array().is_some_and(|a| !a.is_empty()
+                        && a.iter().all(|t| matches!(
+                            t.as_str(),
+                            Some(
+                                "list_files"
+                                    | "read_file"
+                                    | "search_skills"
+                                    | "load_skill"
+                                    | "office_get_status"
+                            )
+                        )))
+                    && c["type"] == "audio.start"
+                    && c["source"] == "pcm"
+                    && c["transcriber"] == "paraformer"
+                    && c.get("steer_task_id").is_none()
+                    && c["discussion_only"] != true
+                    && c["speculative_reply"] != true,
+                "voice scheduling requires host read-only voice_tools and local PCM Paraformer"
+            );
+        }
         if let Some(task) = c.get("steer_task_id") {
             self.delegate.check_target(task)?;
             ensure!(
@@ -754,10 +804,14 @@ impl Session {
     async fn handle(&mut self, mut c: Value) -> Result<()> {
         let app = self.app.clone();
         match text(&c, "type") {
+            "feedback.subscribe" | "feedback.defer" | "feedback.ack" => {
+                self.feedback_command(&c).await?
+            }
             "native.start" => self.native(c).await?,
             "ping" => self.send(json!({"type":"pong"})).await?,
             "stop" => self.stop_all().await?,
             "playback.stop" => {
+                self.feedback.enabled = false;
                 let active = self.turn.active() && !self.playback.is_cancelled();
                 self.playback.cancel();
                 self.send(json!({"type":"playback.stopped","active":active}))

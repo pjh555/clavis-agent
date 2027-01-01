@@ -8,6 +8,7 @@ mod native;
 mod offline;
 mod paraformer;
 mod progressive;
+mod schedule;
 mod stream_tts;
 mod voice_pipe;
 mod vosk;

@@ -56,6 +56,8 @@ clavisctl resume 会话ID 任务ID
 clavisctl steer 会话ID 任务ID 新目标
 clavisctl trace 会话ID 任务ID
 clavisctl task 任务ID
+clavisctl schedule 目标JSON
+clavisctl queue
 clavisctl call 工具名 [JSON对象]
 clavisctl approve 任务ID 审批ID
 clavisctl approve-background 任务ID 审批ID
@@ -63,7 +65,7 @@ clavisctl reject 任务ID 审批ID
 clavisctl cancel 任务ID
 clavisctl realtime
 clavisctl voice-devices
-clavisctl voice-live [--aec] [SOURCE SINK]
+clavisctl voice-live [--feedback | --schedule] [--aec] [SOURCE SINK]
 clavisctl voice-live --native [--auto-route] [SOURCE SINK]
 clavisctl voice-stream  # stdin 16 kHz PCM16LE → stdout 24 kHz PCM16LE
 clavisctl app-server
@@ -149,6 +151,15 @@ fn http_command(args: &[String], session: Option<&str>) -> Result<(String, Optio
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (route, mut body) = match args.as_slice() {
         ["jobs"] => return Ok(("/v1/harness/goals".into(), None)),
+        ["queue"] => return Ok(("/v1/harness/schedule".into(), None)),
+        ["schedule", raw] => {
+            let b: Value = serde_json::from_str(raw)?;
+            ensure!(
+                b.is_object() && b["message"].is_string(),
+                "expected a goal object"
+            );
+            ("/v1/harness/schedule", b)
+        }
         ["teams"] => return Ok(("/v1/harness/teams".into(), None)),
         ["goal", words @ ..] if !words.is_empty() => (
             "/v1/harness/tasks",
@@ -653,6 +664,20 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_cli_distinguishes_listing_and_submission() {
+        assert_eq!(
+            parse(&["queue"]).unwrap(),
+            ("/v1/harness/schedule".into(), None)
+        );
+        assert!(parse(&["schedule", "[]"]).is_err());
+        let (_, body) = parse(&[
+            "schedule",
+            r#"{"message":"list files","schedule":{"priority":2}}"#,
+        ])
+        .unwrap();
+        assert_eq!(body.unwrap()["schedule"]["priority"], 2);
+    }
     fn parse(args: &[&str]) -> Result<(String, Option<Value>)> {
         http_command(
             &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),

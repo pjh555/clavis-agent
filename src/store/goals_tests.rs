@@ -9,6 +9,7 @@ fn goal() -> Work {
         limits: Limits::default(),
         yield_after_steps: None,
         auto_resume_slices: false,
+        fast_prompt: None,
     });
     w
 }
@@ -120,5 +121,38 @@ fn automatic_slice_rejects_superseded_generation_after_restart() -> Result<()> {
     let resumed = db.resume_goal(&w.session, &w.task, (1, 2), Some(fresh))?;
     db.yield_goal(&resumed, "manual")?;
     assert!(db.restart_candidates(0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scheduler_orders_eligible_jobs_and_enforces_concurrency_before_resume() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Store::open(&tmp.path().join("db"))?;
+    let mut jobs = Vec::new();
+    for priority in [1, 9, 9] {
+        let mut w = goal();
+        w.session = id();
+        let spec = serde_json::from_value(json!({"priority":priority}))?;
+        db.begin_with(&w, Some(&spec))?;
+        jobs.push(w);
+    }
+    let ready = db.ready_jobs(2)?;
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0]["task_id"], jobs[1].task);
+    assert_eq!(ready[1]["task_id"], jobs[2].task);
+    let active = &jobs[1];
+    db.resume_goal(
+        &active.session,
+        &active.task,
+        (1, 2),
+        ready[0]["generation"].as_u64(),
+    )?;
+    assert!(db.check_slot(&jobs[2].task, 1).is_err());
+    assert!(db.ready_jobs(1)?.is_empty());
+    db.exec(
+        "UPDATE scheduled SET due=due-330 WHERE task=?",
+        [&jobs[0].task],
+    )?;
+    assert_eq!(db.ready_jobs(2)?[0]["task_id"], jobs[0].task);
     Ok(())
 }

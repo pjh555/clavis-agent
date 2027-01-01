@@ -35,6 +35,7 @@ struct Handle {
 }
 #[derive(Default)]
 pub struct ThreadManager {
+    slots: usize,
     active: Mutex<HashMap<String, Handle>>,
 }
 
@@ -49,6 +50,12 @@ pub struct Turn<'a> {
 }
 
 impl ThreadManager {
+    pub(crate) fn with_slots(slots: usize) -> Self {
+        Self {
+            slots,
+            ..Default::default()
+        }
+    }
     pub fn submit<'a>(
         &'a self,
         db: &'a Store,
@@ -58,6 +65,9 @@ impl ThreadManager {
         let mut map = self.active.lock().unwrap();
         ensure!(!shutdown.is_cancelled(), "agent stopping");
         ensure!(map.len() < 16, "agent busy");
+        if let Submission::Resume { task, .. } | Submission::Approve { task, .. } = &request {
+            db.check_slot(task, self.slots)?;
+        }
         let new = matches!(&request, Submission::Start(_));
         let (mut work, approved) = match request {
             Submission::Resume {

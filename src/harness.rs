@@ -450,10 +450,20 @@ impl Runtime {
         Ok(admitted)
     }
     async fn resume_batch(self: &Arc<Self>, cursor: &mut i64) -> Result<usize> {
-        let goals = self.db.restart_candidates(*cursor)?;
+        let mut goals = self.db.restart_candidates(*cursor)?;
+        *cursor = if goals.len() < 16 {
+            0
+        } else {
+            goals.last().unwrap()["cursor"]
+                .as_i64()
+                .context("missing cursor")?
+        };
+        let slots = crate::store::schedule::capacity(&self.config)?;
+        if slots > 0 {
+            goals.extend(self.db.ready_jobs(slots)?);
+        }
         let mut admitted = 0;
         for goal in &goals {
-            *cursor = goal["cursor"].as_i64().context("missing cursor")?;
             let generation = goal["generation"].as_u64().context("missing generation")?;
             if background(
                 self.clone(),
@@ -469,9 +479,7 @@ impl Runtime {
                 admitted += 1;
             }
         }
-        if goals.len() < 16 {
-            *cursor = 0
-        }
+
         Ok(admitted)
     }
 }

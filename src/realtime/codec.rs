@@ -123,12 +123,14 @@ impl Endpoint {
 pub(super) enum Synthesizer {
     Network(Arc<Endpoint>),
     Flite(String),
+    Vits(super::vits::Vits),
 }
 impl Synthesizer {
     pub(super) fn load(cfg: &Value) -> Result<Self> {
         let spec = &cfg["tts"];
         match spec.get("engine").map(Value::as_str) {
             None | Some(Some("provider")) => Ok(Self::Network(Endpoint::load(cfg, "tts")?)),
+            Some(Some("vits")) => Ok(Self::Vits(super::vits::Vits::load(cfg)?)),
             Some(Some("flite")) => {
                 let voice = spec
                     .get("voice")
@@ -150,12 +152,14 @@ impl Synthesizer {
     pub(super) async fn synthesize(&self, words: &str) -> Result<PcmReply> {
         match self {
             Self::Network(ep) => ep.synthesize(words).await,
+            Self::Vits(model) => Ok(PcmReply::Rendered(Some(model.render(words).await?))),
             Self::Flite(voice) => Ok(PcmReply::Local(super::offline::Flite::start(voice, words)?)),
         }
     }
 }
 pub(super) enum PcmReply {
     Network(Response),
+    Rendered(Option<Vec<u8>>),
     Local(super::offline::Flite),
 }
 pub(super) const MAX_PCM: usize = 24_000 * 2 * 90;
@@ -176,6 +180,7 @@ impl PcmReply {
                     .await
                     .map_err(|_| anyhow!("speech output interrupted"))?,
                 Self::Local(pipe) => pipe.next().await?.map(Into::into),
+                Self::Rendered(pcm) => pcm.take().map(Into::into),
             };
             let Some(chunk) = next else { break };
 

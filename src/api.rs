@@ -296,6 +296,9 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
         ("GET", "/v1/harness/teams") => crate::surfaces::teams::list_teams(rt),
         ("GET", "/v1/harness/goals") => Ok(json!({"ok":true,"goals":rt.db.goals("",true)?})),
         ("POST", "/v1/harness/teams") => crate::surfaces::teams::submit_team(rt, b).await,
+        ("GET", "/v1/harness/schedule") => Ok(json!({"ok":true,"jobs":db.scheduled()?})),
+        ("POST", "/v1/harness/schedule") => rt.schedule(b),
+        ("POST", "/v1/harness/tasks") if b.get("schedule").is_some() => rt.schedule(b),
         ("POST", "/v1/harness/tasks") => crate::harness::enqueue(rt.clone(), b.clone()).await,
         ("GET", "/v1/harness/timeline") => Ok(
             json!({"ok":true,"events":db.timeline(text(q,"session_id"),text(q,"task_id"),text(q,"after").parse().unwrap_or(0))?}),
