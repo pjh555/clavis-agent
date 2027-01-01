@@ -249,14 +249,14 @@ impl Policy {
         );
         let plan: Proposal =
             serde_json::from_value(call.args).context("invalid proposal schema")?;
-        ensure!(
-            (1..=self.max).contains(&plan.subagents.len()),
-            "agent count outside budget"
-        );
         self.compile_plan(rt, plan, attempts)
     }
 
     fn compile_plan(&self, rt: &App, plan: Proposal, attempts: u8) -> Result<(Graph, Value)> {
+        ensure!(
+            (1..=self.max).contains(&plan.subagents.len()),
+            "agent count outside budget"
+        );
         let mut pending = self.required.clone();
         let mut nodes = Vec::new();
         for a in &plan.subagents {

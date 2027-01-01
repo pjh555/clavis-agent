@@ -1,8 +1,27 @@
-# Clavis Agent Harness 0.14.0
+# Clavis Agent Harness 0.15.0
 
 一个可嵌入的 Rust Agent 运行时，面向工具调用、目标规划和实时语音协作。宿主可直接链接 `clavis_agent`，也可以启动本地守护进程，通过 HTTP、SSE、App Server 或全双工 WebSocket 调用同一套执行逻辑。运行时不依赖窗口、屏幕、键鼠或 UI 树。
 
-## 0.14 的核心能力
+## 0.15 新增能力
+
+| 任务 | 入口和行为 |
+| --- | --- |
+| 跨文件重命名 | [clavis-repo --rename](docs/semantic.md) 不调用语言模型。检查原项目、逐次审批、复测并反向核对引用，最后导出可审阅的 Git 补丁 |
+| 修复被阻塞的计划 | [adapt.max_diagnostics](docs/auto-teams.md) 允许先增派只读节点查找备用来源，再交给接替者读取。默认关闭 |
+| 调用 MCP 提示模板 | [mcp_list_prompts 和 mcp_get_prompt](docs/mcp.md) 分别审批目录和模板请求，只向指定服务发送已批准的字符串参数 |
+| 查找技能资料 | [list_skill_resources](docs/skills.md) 按目录分页列出文件，模型按需读取正文。技能清单可提供展示名和建议提问 |
+| 更正中文钟点 | [realtime.confirm_times](docs/mandarin.md) 暂停时间冲突的语音请求，支持选择候选或完整重述。默认关闭 |
+
+从源码检验新功能，无须配置在线模型。在 Linux 的项目根目录执行以下命令。
+
+```bash
+cargo test --locked --workspace
+cargo run --locked --example adaptive_team -- --diagnose-before-edit
+```
+
+[0.15 开发说明](docs/Clavis-Harness-0.15.0.zh-CN.md) 介绍运行时如何处理这些请求。[验证记录](docs/validation.md) 列出专项测试、环境和限制。
+
+## 其他核心能力
 
 | 场景 | 操作 |
 | --- | --- |
@@ -34,7 +53,7 @@
 | 多 Agent 协作 | `clavisctl team-submit` 提交后台依赖图，`edit` 节点可分别修改指定文件，补丁逐次审批，完成后由后续节点复核 |
 | 语音对话 | `clavisctl voice-stream` 接收 16 kHz PCM，默认使用 Vosk 流式识别，边生成边返回 24 kHz PCM。需要启用语音服务和流式配置 |
 
-## 一分钟验证
+## 运行预编译示例
 
 在 Linux x86-64 预编译包根目录运行以下命令。
 
@@ -139,9 +158,9 @@ agent_pid=$!
 - [自动团队规划](docs/auto-teams.md) · [可控长期记忆](docs/memory.md) · [音频设备](docs/devices.md) · [双工基准](docs/benchmark.md)
 - [持久化任务和重启恢复](docs/durable.md) · [自主编程与验收](docs/coding.md) · [多 Agent 编排](docs/teams.md)
 - [标准 Skills 与资源](docs/skills.md) · [MCP 服务](docs/mcp.md) · [受控进程与精确补丁](docs/execution.md)
-- [架构、源码对照和协议示例](docs/Clavis-Harness-0.14.0.zh-CN.md)
+- [0.15 源码与协议变动](docs/Clavis-Harness-0.15.0.zh-CN.md) · [0.14 架构和协议基线](docs/Clavis-Harness-0.14.0.zh-CN.md)
 - [Rust 工具注册和审批](docs/tools.md) · [本地工作区、文档和 MCP](crates/local/README.md)
 - [模型协议与路由](crates/model/README.md) · [双工、语音、任务委托](docs/realtime.md)
 - [上下文和持久化](docs/context.md) · [验证记录](docs/validation.md)
 
-升级 0.1 至 0.13 的实例前请停服并备份整个状态目录。首次启动将 SQLite 数据库升级到 schema 14。请使用升级前的备份回退。0.1 与 0.2 的旧文件操作票据需重新审批，0.3 至 0.13 的同工作区文件票据可在有效期内继续使用。旧版未绑定命名空间的记忆写入需要重新确认。守护进程面向单用户本机环境，状态目录和凭据必须保持私有。会话间共用文件工作区。第三方进程和原生回调需要宿主信任。
+升级 0.1 至 0.14 的实例前请停服并备份整个状态目录。0.15 沿用 0.14 的 SQLite schema 14，更早的版本首次启动时自动迁移。请使用升级前的备份回退。0.1 与 0.2 的旧文件操作票据需重新审批，0.3 至 0.14 的同工作区文件票据可在有效期内继续使用。旧版未绑定命名空间的记忆写入需要重新确认。守护进程面向单用户本机环境，状态目录和凭据必须保持私有。会话间共用文件工作区。第三方进程和原生回调需要宿主信任。

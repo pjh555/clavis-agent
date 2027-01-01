@@ -32,6 +32,8 @@ struct Policy {
 }
 #[derive(Deserialize, Default)]
 struct Interface {
+    display_name: Option<serde_yaml::Value>,
+    default_prompt: Option<serde_yaml::Value>,
     short_description: Option<String>,
 }
 #[derive(Deserialize, Default)]
@@ -81,6 +83,8 @@ pub(super) struct Entry {
     pub implicit: bool,
     description: String,
     short: Option<String>,
+    display_name: Option<String>,
+    default_prompt: Option<String>,
     source: &'static str,
     mcp: Vec<String>,
     dir: Directory,
@@ -120,6 +124,11 @@ impl Entry {
             .as_deref()
             .map(clean)
             .transpose()?;
+        // These optional hints were ignored before 0.15. A malformed hint
+        // must not hide a package or expose a lower-priority namesake.
+        let hint = |value: Option<serde_yaml::Value>| clean(value.as_ref()?.as_str()?).ok();
+        let display_name = hint(options.interface.display_name).filter(|n| n.chars().count() <= 64);
+        let default_prompt = hint(options.interface.default_prompt);
         let implicit = options.policy.allow_implicit_invocation.unwrap_or(true);
         let mut mcp = vec![];
         for dep in options.dependencies.tools {
@@ -139,6 +148,8 @@ impl Entry {
             implicit,
             description,
             short,
+            display_name,
+            default_prompt,
             source,
             mcp,
             dir,
@@ -166,7 +177,19 @@ impl Entry {
         );
         self.verify_options()
     }
-    pub fn public(&self, generation: &str) -> Value {
+    pub fn catalog(&self, generation: &str) -> Value {
+        // Presentation hints are for the caller. Never append a suggested
+        // prompt to the user's selection or to the model's instructions.
+        let mut entry = self.public(generation);
+        if let Some(name) = &self.display_name {
+            entry["display_name"] = json!(name);
+        }
+        if let Some(prompt) = &self.default_prompt {
+            entry["default_prompt"] = json!(prompt);
+        }
+        entry
+    }
+    fn public(&self, generation: &str) -> Value {
         json!({"name":self.name,"generation":generation,"description":self.description,"short_description":self.short,
             "source":self.source,"allow_implicit_invocation":self.implicit,"mcp_dependencies":self.mcp,"enabled":true})
     }
@@ -183,10 +206,8 @@ impl Entry {
         data["untrusted"] = json!(true);
         Ok(data)
     }
-    pub fn resource(&self, path: &str) -> Result<String> {
-        let (folder, _) = path
-            .split_once('/')
-            .context("expected a relative skill resource path")?;
+    fn validate_path(&self, path: &str) -> Result<()> {
+        let folder = path.split('/').next().unwrap_or_default();
         ensure!(
             path.len() <= 1024
                 && matches!(folder, "assets" | "references" | "scripts")
@@ -197,7 +218,45 @@ impl Entry {
                     .all(|s| !s.is_empty() && !s.starts_with('.')),
             "expected a relative path below references, assets or scripts"
         );
+        self.verify()
+    }
+    pub fn resources(&self, directory: &str, after: &str, limit: usize) -> Result<Value> {
+        self.validate_path(directory)?;
+        ensure!(
+            (1..=32).contains(&limit)
+                && after.len() <= 255
+                && !after.contains(['/', '\\'])
+                && !after.starts_with('.')
+                && !after.chars().any(char::is_control),
+            "invalid resource page"
+        );
+        let mut entries = vec![];
+        let mut next = None;
+        let mut bytes = 0;
+        for (name, size) in self.dir.resources(directory, RESOURCE_BYTES as u64)? {
+            if name.as_str() <= after {
+                continue;
+            }
+            let item =
+                json!({"name":name,"kind":if size.is_some(){"file"}else{"directory"},"bytes":size});
+            bytes += serde_json::to_vec(&item)?.len() + 1;
+            if entries.len() == limit || bytes > 8192 {
+                next = entries.last().map(|v: &Value| v["name"].clone());
+                break;
+            }
+            entries.push(item);
+        }
         self.verify()?;
+        Ok(
+            json!({"name":self.name,"directory":directory,"entries":entries,"next_after":next,"untrusted":true}),
+        )
+    }
+    pub fn resource(&self, path: &str) -> Result<String> {
+        ensure!(
+            path.contains('/'),
+            "expected a relative skill resource path"
+        );
+        self.validate_path(path)?;
         Ok(self.dir.text(path, RESOURCE_BYTES)?.0)
     }
 }

@@ -18,6 +18,8 @@ struct Options {
     max_revisions: u8,
     #[serde(default)]
     repair_before_edit: bool,
+    #[serde(default)]
+    max_diagnostics: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,6 +30,10 @@ pub(crate) struct Adaptive {
     history: Vec<Value>,
     seen: Vec<(String, String)>,
     retired: Vec<String>,
+    // Keep the earlier failed role/task pairs private. Fresh node IDs alone
+    // cannot distinguish an alternate investigation from a retry loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_reads: Vec<(String, String)>,
     retired_rounds: u64,
     retired_tools: u64,
 }
@@ -42,18 +48,32 @@ pub(super) fn configure(b: &mut Value, limits: Limits) -> Result<Option<Adaptive
         (1..=limits.max_replans.min(3)).contains(&options.max_revisions),
         "max_revisions must be 1-3 within harness.max_replans"
     );
+    ensure!(
+        options.max_diagnostics <= 3
+            && (options.max_diagnostics == 0 || options.repair_before_edit),
+        "max_diagnostics must be 0-3 and requires repair_before_edit"
+    );
     Ok(Some(Adaptive {
         options,
         policy: b.clone(),
         history: vec![],
         seen: vec![],
         retired: vec![],
+        retired_reads: vec![],
         retired_rounds: 0,
         retired_tools: 0,
     }))
 }
 
 impl Adaptive {
+    fn diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.history
+            .iter()
+            .filter_map(|h| h["diagnostics"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
     pub(crate) fn project(mut self, report: &mut Value, epoch: i64) {
         if let Some(last) = self.history.last_mut()
             && (!matches!(text(report, "status"), "running" | "pausing")
@@ -76,6 +96,9 @@ impl Adaptive {
             "history":self.history,"retired_usage":{"model_rounds":self.retired_rounds,"tool_attempts":self.retired_tools}});
         if self.options.repair_before_edit {
             report["adapt"]["repair_before_edit"] = json!(true);
+            if self.options.max_diagnostics > 0 {
+                report["adapt"]["max_diagnostics"] = json!(self.options.max_diagnostics);
+            }
         }
     }
 }
@@ -262,6 +285,14 @@ pub(crate) async fn revise(
         let Some(failed) = repair::blocked_reads(&graph.jobs, results) else {
             return Ok(Revision::Unchanged);
         };
+        // A failed diagnostic is terminal for this branch. Never insert a
+        // diagnostic for another diagnostic or silently discard its failure.
+        if active
+            .diagnostics()
+            .any(|id| failed.iter().any(|&i| graph.jobs[i].id == id))
+        {
+            return Ok(Revision::Unchanged);
+        }
         failed
     } else {
         vec![]
@@ -336,6 +367,25 @@ pub(crate) async fn revise(
             next.history[index]["decision"] = json!("applied");
             next.history[index]["after"] =
                 json!(change.graph.jobs.iter().map(|j| &j.id).collect::<Vec<_>>());
+            if !repairs.is_empty() {
+                let prior = &graph
+                    .decomposition
+                    .as_ref()
+                    .context("missing prior plan")?
+                    .plan;
+                for &i in &repairs {
+                    let a = &prior.subagents[i];
+                    next.retired_reads
+                        .push((a.role.clone(), a.task.trim().to_owned()));
+                }
+                // Before-edit repairs append diagnostics after the locked
+                // positions. Charge only nodes committed in this transaction.
+                let added = &change.graph.jobs[graph.jobs.len()..];
+                if !added.is_empty() {
+                    next.history[index]["diagnostics"] =
+                        json!(added.iter().map(|j| &j.id).collect::<Vec<_>>());
+                }
+            }
             for (job, r) in graph.jobs.iter().zip(results.iter()) {
                 if !r.is_null() && state(r) != "succeeded" {
                     next.retired.push(job.id.clone());

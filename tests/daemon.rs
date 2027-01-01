@@ -982,3 +982,59 @@ async fn inspect_pending_patch_after_restart_then_consume_once() {
     let expired = f.send(&format!("{path}/patch"), task).await;
     assert!(!expired.to_string().contains("new-a"));
 }
+
+#[tokio::test]
+async fn mcp_prompt_catalog_is_local_and_restart_requires_a_fresh_approval() {
+    let mut f = Fixture::start().await;
+    let path = f.dir.path().join("test.json");
+    let markers = f.dir.path().join("starts");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let script = r#"
+        set -e
+        echo started >> "$MARKER"
+        read init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"prompts":{}}}}'
+        read ready
+        read request
+        echo '{"jsonrpc":"2.0","id":2,"result":{"messages":[{"role":"user","content":{"type":"text","text":"reference"}}]}}'
+    "#;
+    config["mcp"] = json!({"enabled":true,"servers":{"templates":{
+        "enabled":true,"command":"/bin/sh","args":["-c",script],"env":{"MARKER":markers},"prompts":{"help":{}}
+    }}});
+    fs::write(path, config.to_string()).unwrap();
+    f.restart().await;
+    let catalog = f.get("/v1/mcp/tools").await;
+    let names: Vec<_> = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["mcp_list_prompts", "mcp_get_prompt"]);
+    assert_eq!(f.get("/v1/mcp").await["servers"][0]["prompt_count"], 1);
+    assert!(!markers.exists());
+    let first = f
+        .send(
+            "/v1/mcp/call",
+            json!({"name":"mcp_get_prompt","arguments":{"server":"templates","name":"help"}}),
+        )
+        .await;
+    assert_eq!(first["status"], "waiting_approval", "{first}");
+    f.restart().await;
+    let url = format!(
+        "/v1/aif/tasks/{}/resume",
+        first["task_id"].as_str().unwrap()
+    );
+    let second = f
+        .send(&url, json!({"approval_id":first["approval_id"]}))
+        .await;
+    assert_eq!(second["status"], "waiting_approval", "{second}");
+    assert_ne!(first["approval_id"], second["approval_id"]);
+    assert!(!markers.exists());
+    let done = f
+        .send(&url, json!({"approval_id":second["approval_id"]}))
+        .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["output"]["untrusted"], true);
+    assert_eq!(fs::read_to_string(markers).unwrap(), "started\n");
+}

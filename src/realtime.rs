@@ -67,6 +67,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<()> {
         "streaming_tts",
         "mandarin",
         "confirm_dates",
+        "confirm_times",
         "require_wake_word",
         "early_wake",
     ] {
@@ -82,6 +83,10 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<()> {
     ensure!(
         cfg["realtime"]["confirm_dates"] != true || cfg["realtime"]["mandarin"] == true,
         "confirm_dates requires mandarin"
+    );
+    ensure!(
+        cfg["realtime"]["confirm_times"] != true || cfg["realtime"]["mandarin"] == true,
+        "confirm_times requires mandarin"
     );
     if cfg["realtime"]["require_wake_word"] == true {
         let wake = text(&cfg["voice"], "wake_word");
@@ -186,7 +191,10 @@ impl Session {
         let wake = (app.config["realtime"]["require_wake_word"] == true)
             .then(|| text(&app.config["voice"], "wake_word").to_owned());
         let speech = SpeechGate::new(app.config["realtime"]["mandarin"] == true);
-        let dates = dates::Guard::new(app.config["realtime"]["confirm_dates"] == true);
+        let dates = dates::Guard::new(
+            app.config["realtime"]["confirm_dates"] == true,
+            app.config["realtime"]["confirm_times"] == true,
+        );
         Self {
             dates,
             app,
@@ -281,15 +289,16 @@ impl Session {
     async fn run(&mut self) -> Result<()> {
         self.send(json!({"type":"session.ready","version":2,"audio":false,
             "mandarin":self.app.config["realtime"]["mandarin"]==true,
-            "confirm_dates":self.dates.enabled,
+            "confirm_dates":self.dates.confirm_dates,
+            "confirm_times":self.dates.confirm_times,
             "require_wake_word":self.wake.is_some(),
             "early_wake_available":self.app.config["realtime"]["early_wake"]==true,
-            "preview_available":self.wake.is_none() && !self.dates.enabled && self.app.config["realtime"]["preview"]==true,
+            "preview_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["preview"]==true,
             "streaming_tts_available":self.app.config["realtime"]["streaming_tts"]==true,
             "voice_transcriber":self.app.config["voice"]["transcriber"].as_str().unwrap_or("vosk"),
             "streaming_asr_available":self.app.config["realtime"]["streaming_asr"]==true,
             "progressive_asr_available":self.app.config["realtime"]["progressive_asr"]==true,
-            "speculative_reply_available":self.wake.is_none() && !self.dates.enabled && self.app.config["realtime"]["speculative_reply"]==true,
+            "speculative_reply_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["speculative_reply"]==true,
             "capabilities":["steer","speech","pcm16le","context","task.delegate"]}))
             .await?;
         loop {
@@ -441,8 +450,8 @@ impl Session {
         }
     }
     async fn partial(&mut self, seq: u64, words: &str, samples: Option<usize>) -> Result<()> {
-        if self.dates.enabled {
-            // Do not expose a date extracted from undirected background speech.
+        if self.dates.enabled() {
+            // Do not expose a day or time extracted from undirected background speech.
             let body = match self.wake.as_deref() {
                 Some(wake) if !self.speech.is_echo(words) => mandarin::directed(words, wake),
                 Some(_) => None,
@@ -474,6 +483,9 @@ impl Session {
         if self.dates.conflicting_prefixes() {
             packet["date_conflict"] = json!(true);
         }
+        if self.dates.conflicting_times() {
+            packet["time_conflict"] = json!(true);
+        }
         if let Some(samples) = samples {
             packet["source"] = if self.hybrid() {
                 json!("vosk")
@@ -482,7 +494,7 @@ impl Session {
             };
             packet["samples"] = json!(samples);
         }
-        if !self.dates.enabled
+        if !self.dates.enabled()
             && let Some(mode) =
                 preview::Mode::select(&self.app.config, &self.audio_options, &self.sid)
         {
@@ -527,12 +539,7 @@ impl Session {
             match decision {
                 dates::Verdict::Proceed => {}
                 dates::Verdict::Hold(event) => return self.send(event).await,
-                dates::Verdict::Ignore | dates::Verdict::Discard => {
-                    let reason = if matches!(decision, dates::Verdict::Discard) {
-                        "date_discarded"
-                    } else {
-                        "invalid_date_selection"
-                    };
+                dates::Verdict::Ignore(reason) => {
                     return self
                         .send(json!({"type":"speech.ignored","utterance":seq,"reason":reason}))
                         .await;
@@ -541,10 +548,11 @@ impl Session {
                     seq: previous,
                     text,
                     method,
+                    field,
                 } => {
                     packet["text"] = json!(text);
                     packet["corrects"] = json!(previous);
-                    packet["date_resolution"] = json!(method);
+                    packet[field] = json!(method);
                 }
             }
         }
@@ -844,6 +852,8 @@ fn realtime_wake_configuration_fails_closed() {
     for cfg in [
         json!({"realtime":{"mandarin":1}}),
         json!({"realtime":{"confirm_dates":true}}),
+        json!({"realtime":{"confirm_times":true}}),
+        json!({"realtime":{"mandarin":true,"confirm_times":"yes"}}),
         json!({"realtime":{"mandarin":true,"confirm_dates":"yes"}}),
         json!({"realtime":{"early_wake":true}}),
         json!({"realtime":{"early_wake":"yes"}}),

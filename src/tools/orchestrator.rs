@@ -201,6 +201,7 @@ impl RegisteredTool {
                         .filter(|v| v["enabled"] == true)
                         .context("skill missing or disabled")
                 }
+                "list_skill_resources" => skills.context("missing skill snapshot")?.resources(args),
                 "read_skill_resource" => skills
                     .context("missing skill snapshot")?
                     .resource(text(args, "name"), text(args, "path")),

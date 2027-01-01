@@ -112,7 +112,7 @@ pub(super) async fn run(cfg: ClientConfig) -> Result<()> {
                         }
                         "turn.started"=>busy=true,
                         "speech.ignored" if pending_wake=>pending_wake=false,
-                        "turn.done"|"speech.ignored"|"speech.date_required"=>busy=false,
+                        "turn.done"|"speech.ignored"|"speech.date_required"|"speech.time_required"=>busy=false,
                         "pong"=>drained_input=true,
                         _=>()
                     }

@@ -28,11 +28,13 @@ pub(super) struct Discovery {
     pub(super) protocol: String,
     tools: Listing,
     resources: Listing,
+    prompts: Listing,
 }
 impl Discovery {
     pub(super) fn notify(&mut self, method: &str) {
         let entry = match method {
             "notifications/tools/list_changed" => &mut self.tools,
+            "notifications/prompts/list_changed" => &mut self.prompts,
             "notifications/resources/list_changed" => &mut self.resources,
             _ => return,
         };
@@ -45,6 +47,7 @@ impl Discovery {
     pub(super) fn listed(&mut self, method: &str, before: &Self, result: &mut Value) {
         let (field, entry, initial) = match method {
             "tools/list" => ("tools", &mut self.tools, &before.tools),
+            "prompts/list" => ("prompts", &mut self.prompts, &before.prompts),
             "resources/list" => ("resources", &mut self.resources, &before.resources),
             _ => return,
         };
@@ -263,7 +266,7 @@ impl crate::Local {
     /// copies peer credentials, schema bodies or descriptions.
     pub fn mcp_sessions(&self) -> Value {
         let mut sessions = Vec::new();
-        for (name, server) in &self.servers.0 {
+        for (name, server) in &self.servers.entries {
             let slot = server.pool.slot.lock().unwrap();
             let Some(s) = slot.as_ref() else { continue };
             let (state, remaining) = match s.state {
@@ -293,7 +296,7 @@ impl crate::Local {
         ensure!(!t.session_id.is_empty(), "MCP session required");
         let server = self
             .servers
-            .0
+            .entries
             .get(&t.server)
             .context("MCP server not enabled")?;
         let mut slot = server.pool.slot.lock().unwrap();

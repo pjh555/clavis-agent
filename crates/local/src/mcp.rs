@@ -4,6 +4,7 @@
 mod http;
 mod oauth;
 mod pool;
+mod prompts;
 mod rpc;
 
 use crate::{process::DEADLINE, spec};
@@ -42,6 +43,8 @@ struct Config {
     tools: Vec<String>,
     #[serde(default)]
     resources: Vec<String>,
+    #[serde(default)]
+    prompts: BTreeMap<String, prompts::Policy>,
     #[serde(default, rename = "inputSchemas")]
     input_schemas: BTreeMap<String, Value>,
 }
@@ -100,12 +103,12 @@ impl Config {
             );
         }
         ensure!(
-            !self.tools.is_empty() || !self.resources.is_empty(),
-            "missing MCP tool or resource allowlist"
+            !self.tools.is_empty() || !self.resources.is_empty() || !self.prompts.is_empty(),
+            "missing MCP allowlist"
         );
         ensure!(
-            self.tools.len() <= 64 && self.resources.len() <= 64,
-            "too many MCP tools or resources"
+            self.tools.len() <= 64 && self.resources.len() <= 64 && self.prompts.len() <= 64,
+            "too many MCP tools, resources or prompts"
         );
         for (i, tool) in self.tools.iter().enumerate() {
             ensure!(
@@ -139,7 +142,10 @@ struct Server {
     cfg: Config,
     pool: pool::Pool,
 }
-pub(crate) struct Servers(BTreeMap<String, Server>);
+pub(crate) struct Servers {
+    entries: BTreeMap<String, Server>,
+    prompt_specs: Vec<Value>,
+}
 
 fn valid_label(name: &str) -> bool {
     !name.is_empty()
@@ -168,7 +174,9 @@ impl Servers {
         {
             for (name, value) in map {
                 if value["enabled"] != true
-                    || (value["tools"].is_null() && value["resources"].is_null())
+                    || (value["tools"].is_null()
+                        && value["resources"].is_null()
+                        && value["prompts"].is_null())
                 {
                     continue;
                 }
@@ -185,17 +193,20 @@ impl Servers {
                 );
             }
         }
-        Ok(Self(servers))
+        Ok(Self {
+            prompt_specs: prompts::specs(&servers)?,
+            entries: servers,
+        })
     }
     pub(crate) fn status(&self) -> Value {
-        Value::Array(self.0.iter().map(|(name,s)|json!({
+        Value::Array(self.entries.iter().map(|(name,s)|json!({
             "name":name,"enabled":true,"transport":s.cfg.transport(),"tool_count":s.cfg.tools.len(),
-            "resource_count":s.cfg.resources.len(),"persistent":s.cfg.persistent()
+            "resource_count":s.cfg.resources.len(),"prompt_count":s.cfg.prompts.len(),"persistent":s.cfg.persistent()
         })).collect())
     }
     pub(crate) fn tools(&self, out: &mut Vec<Value>) {
         let names: Vec<_> = self
-            .0
+            .entries
             .iter()
             .filter(|(_, s)| !s.cfg.tools.is_empty())
             .map(|(n, _)| n)
@@ -211,7 +222,7 @@ impl Servers {
             ));
         }
         let names: Vec<_> = self
-            .0
+            .entries
             .iter()
             .filter(|(_, s)| !s.cfg.resources.is_empty())
             .map(|(n, _)| n)
@@ -228,7 +239,8 @@ impl Servers {
             out.push(spec("mcp_read_resource","Read a single explicitly permitted resource URI.","mcp","write",
                 json!({"server":{"type":"string","enum":names},"uri":{"type":"string","maxLength":4096}}),&["server","uri"]));
         }
-        for (name, server) in &self.0 {
+        out.extend_from_slice(&self.prompt_specs);
+        for (name, server) in &self.entries {
             for tool in &server.cfg.tools {
                 let schema = server.cfg.input_schemas.get(tool).cloned().unwrap_or_else(
                     || json!({"type":"object","properties":{},"additionalProperties":true}),
@@ -240,14 +252,22 @@ impl Servers {
         }
     }
     fn prepare(&self, name: &str, args: &Value) -> Result<(&Server, &'static str, Value)> {
-        ensure!(args.is_object(), "MCP arguments must be an object");
+        let fields = args
+            .as_object()
+            .context("MCP arguments must be an object")?;
         let (server_name, tool) = match name {
-            "mcp_list_tools" | "mcp_list_resources" | "mcp_read_resource" => {
-                let count = if name == "mcp_read_resource" { 2 } else { 1 };
+            "mcp_get_prompt" => {
                 ensure!(
-                    args.as_object().is_some_and(|m| m.len() == count),
+                    fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "server" | "name" | "arguments")),
                     "invalid MCP arguments"
                 );
+                (args["server"].as_str().context("missing server")?, None)
+            }
+            "mcp_list_tools" | "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts" => {
+                let count = if name == "mcp_read_resource" { 2 } else { 1 };
+                ensure!(fields.len() == count, "invalid MCP arguments");
                 (args["server"].as_str().context("missing server")?, None)
             }
             _ => {
@@ -258,7 +278,10 @@ impl Servers {
                 (server, Some(tool))
             }
         };
-        let server = self.0.get(server_name).context("MCP server not enabled")?;
+        let server = self
+            .entries
+            .get(server_name)
+            .context("MCP server not enabled")?;
         let (method, params) = match (tool, name) {
             (Some(tool), _) => {
                 ensure!(
@@ -266,6 +289,19 @@ impl Servers {
                     "MCP tool not allowed"
                 );
                 ("tools/call", json!({"name":tool,"arguments":args}))
+            }
+            (None, "mcp_list_prompts") => {
+                ensure!(!server.cfg.prompts.is_empty(), "MCP prompts not allowed");
+                ("prompts/list", json!({}))
+            }
+            (None, "mcp_get_prompt") => {
+                let name = args["name"].as_str().context("missing MCP prompt name")?;
+                let policy = server
+                    .cfg
+                    .prompts
+                    .get(name)
+                    .context("MCP prompt not allowed")?;
+                ("prompts/get", policy.parameters(args)?)
             }
             (None, "mcp_list_resources") => {
                 ensure!(
@@ -312,9 +348,13 @@ impl Server {
     }
     async fn run(&self, rpc: &mut Rpc, method: &str, params: Value) -> Result<Value> {
         match method {
-            "tools/list" | "resources/list" => {
+            "prompts/get" => prompts::project(&rpc.request(method, params).await?),
+            "tools/list" | "resources/list" | "prompts/list" => {
                 let before = rpc.discovery.clone();
                 let mut list = self.discover(rpc, method).await?;
+                if method == "prompts/list" {
+                    list["untrusted"] = json!(true);
+                }
                 rpc.discovery.listed(method, &before, &mut list);
                 Ok(list)
             }
@@ -350,10 +390,11 @@ impl Server {
         }
     }
     async fn discover(&self, rpc: &mut Rpc, method: &str) -> Result<Value> {
-        let (field, key, allowed) = if method == "tools/list" {
-            ("tools", "name", &self.cfg.tools)
-        } else {
-            ("resources", "uri", &self.cfg.resources)
+        let (field, key) = match method {
+            "tools/list" => ("tools", "name"),
+            "resources/list" => ("resources", "uri"),
+            "prompts/list" => ("prompts", "name"),
+            _ => anyhow::bail!("unknown MCP list"),
         };
         let mut items = vec![];
         let mut cursors = HashSet::new();
@@ -363,19 +404,27 @@ impl Server {
             let result = rpc.request(method, params).await?;
             for item in result[field].as_array().context("missing MCP list")? {
                 let name = item[key].as_str().context("missing MCP item id")?;
-                if !allowed.iter().any(|tool| tool == name) {
-                    continue;
-                }
-                ensure!(seen.insert(name.to_owned()), "duplicate MCP definition");
                 let desc = item["description"].as_str().unwrap_or_default();
-                if field == "tools" {
+                if field == "prompts" {
+                    let Some(policy) = self.cfg.prompts.get(name) else {
+                        continue;
+                    };
+                    items.push(policy.describe(item)?);
+                } else if field == "tools" {
+                    if !self.cfg.tools.iter().any(|tool| tool == name) {
+                        continue;
+                    }
                     let schema = &item["inputSchema"];
                     ensure!(schema["type"] == "object", "invalid MCP input schema");
                     let schema = self.cfg.input_schemas.get(name).unwrap_or(schema);
                     items.push(json!({"name":name,"description":desc,"inputSchema":schema}));
                 } else {
+                    if !self.cfg.resources.iter().any(|uri| uri == name) {
+                        continue;
+                    }
                     items.push(json!({"uri":name,"name":item["name"].as_str().unwrap_or_default(),"description":desc,"mimeType":item["mimeType"].as_str()}));
                 }
+                ensure!(seen.insert(name.to_owned()), "duplicate MCP definition");
             }
             if result["nextCursor"].is_null() {
                 return Ok(json!({(field):items,"truncated":false}));

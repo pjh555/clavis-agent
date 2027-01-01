@@ -118,7 +118,13 @@ impl Session {
         Self::spawn(command(root, "--stdio", "src/calc.rs"))
     }
 
-    fn spawn(mut command: Command) -> Self {
+    fn spawn(command: Command) -> Self {
+        let mut host = Self::connect(command);
+        host.event("model.request");
+        host
+    }
+
+    fn connect(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -126,9 +132,7 @@ impl Session {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut host = Self { child, out };
-        host.event("model.request");
-        host
+        Self { child, out }
     }
 
     fn send(&mut self, msg: Value) {
@@ -138,6 +142,12 @@ impl Session {
     fn event(&mut self, expected: &str) -> Value {
         let mut line = String::new();
         self.out.read_line(&mut line).unwrap();
+        if line.is_empty() {
+            let mut reason = String::new();
+            std::io::Read::read_to_string(self.child.stderr.as_mut().unwrap(), &mut reason)
+                .unwrap();
+            panic!("expected {expected}, received EOF: {reason}");
+        }
         let event: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(event["type"], expected, "{event}");
         event

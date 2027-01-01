@@ -161,6 +161,8 @@ impl Audit {
                 "web_search"
                     | "read_url"
                     | "mcp_list_tools"
+                    | "mcp_list_prompts"
+                    | "mcp_get_prompt"
                     | "mcp_list_resources"
                     | "mcp_read_resource"
             );

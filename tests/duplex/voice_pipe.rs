@@ -31,9 +31,9 @@ pub(super) async fn voice_rig(samples: usize) -> VoiceRig {
     configured_rig(samples, false).await
 }
 async fn configured_rig(samples: usize, wake: bool) -> VoiceRig {
-    rig(samples, wake, false).await
+    rig(samples, wake, None).await
 }
-async fn rig(samples: usize, wake: bool, conflicting: bool) -> VoiceRig {
+async fn rig(samples: usize, wake: bool, conflict: Option<&'static str>) -> VoiceRig {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let asr = server.local_addr().unwrap();
     let peer = tokio::spawn(async move {
@@ -48,11 +48,7 @@ async fn rig(samples: usize, wake: bool, conflicting: bool) -> VoiceRig {
                 let words = if wake {
                     // Let the end-of-input ping arrive while ASR is still pending.
                     sleep(Duration::from_millis(150)).await;
-                    if conflicting {
-                        "小羽今天还是明天开会"
-                    } else {
-                        "小 羽， 你 好 语 音 助 手"
-                    }
+                    conflict.unwrap_or("小 羽， 你 好 语 音 助 手")
                 } else {
                     "你好语音助手"
                 };
@@ -130,7 +126,8 @@ async fn rig(samples: usize, wake: bool, conflicting: bool) -> VoiceRig {
     if wake {
         c["realtime"]["mandarin"] = json!(true);
         c["realtime"]["require_wake_word"] = json!(true);
-        c["realtime"]["confirm_dates"] = json!(conflicting);
+        c["realtime"]["confirm_dates"] = json!(conflict.is_some());
+        c["realtime"]["confirm_times"] = json!(conflict.is_some());
         c["voice"]["wake_word_enabled"] = json!(true);
         c["voice"]["wake_word"] = json!("小羽");
     }
@@ -220,12 +217,21 @@ async fn pipe_roundtrip(wake: bool) {
 
 #[tokio::test]
 async fn date_required_at_eof_finishes_without_audio_or_a_model_turn() {
+    held_at_eof("小羽今天还是明天开会", "speech.date_required").await;
+}
+
+#[tokio::test]
+async fn time_required_at_eof_finishes_without_audio_or_a_model_turn() {
+    held_at_eof("小羽明天上午九点还是上午十点开会", "speech.time_required").await;
+}
+
+async fn held_at_eof(words: &'static str, event: &str) {
     let VoiceRig {
         daemon,
         peer,
         mut calls,
         ..
-    } = rig(1, true, true).await;
+    } = rig(1, true, Some(words)).await;
     let mut child = pipe(&daemon);
     child
         .stdin
@@ -241,7 +247,7 @@ async fn date_required_at_eof_finishes_without_audio_or_a_model_turn() {
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{log}");
     assert!(
-        log.contains("speech.date_required") && !log.contains("speech.final"),
+        log.contains(event) && !log.contains("speech.final"),
         "{log}"
     );
     assert!(out.stdout.is_empty() && calls.try_recv().is_err());

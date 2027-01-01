@@ -265,3 +265,30 @@ async fn refresh_rejects_excess_files_instead_of_publishing_a_truncated_set() ->
     assert!(rt.skills.snapshot().load("000-extra")?.is_none());
     Ok(())
 }
+
+#[test]
+fn invalid_optional_interface_hints_do_not_shadow_an_existing_package() -> Result<()> {
+    let work = tempdir()?;
+    let root = work.path().join(".agents/skills");
+    let package = package(&root, "weekly", "weekly notes", "original")?;
+    fs::create_dir(package.join("agents"))?;
+    for invalid in [
+        "display_name: [unexpected]\n  default_prompt: ''".to_owned(),
+        format!(
+            "display_name: {}\n  default_prompt: {{unexpected: true}}",
+            "名".repeat(65)
+        ),
+    ] {
+        fs::write(
+            package.join("agents/openai.yaml"),
+            format!("interface:\n  {invalid}\n"),
+        )?;
+        let snapshot = scan(work.path())?;
+        let catalog = snapshot.list();
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].get("display_name").is_none());
+        assert!(catalog[0].get("default_prompt").is_none());
+        assert_eq!(snapshot.load("weekly")?.unwrap()["content"], "original");
+    }
+    Ok(())
+}

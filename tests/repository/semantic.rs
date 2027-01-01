@@ -185,3 +185,205 @@ fn agent_reuses_and_invalidates_semantic_server_after_approved_patch() {
     host.finish(Some("host rejected action"));
     assert_eq!(fs::read_to_string(dir.join("src/calc.rs")).unwrap(), SOURCE);
 }
+
+fn rename_job(dir: &Path, lib: &str, editable: Value, query: Value) -> Command {
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    git(dir, &["add", "src/lib.rs"]);
+    git(dir, &["commit", "-qm", "rename fixture"]);
+    let mut cmd = command(dir, "--rename", "src/calc.rs");
+    let path = dir.join("job.json");
+    let mut job: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    job["editable"] = editable;
+    job["semantic"] = json!(true);
+    fs::write(path, job.to_string()).unwrap();
+    cmd.arg(query.to_string());
+    cmd
+}
+
+fn approved(host: &mut Session, expected: &str) -> Value {
+    let request = host.event("approval.request");
+    assert_eq!(request["action"]["tool"], expected, "{request}");
+    host.send(json!({"approve":request["ticket"]}));
+    request
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_checks_cross_file_calls_without_touching_homonyms_or_checkout() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let lib = "mod calc;\r\nfn answer()->i32 { 7 }\r\npub fn total()->i32 { /*😀*/ calc::answer()+calc::answer()+answer() }\r\n";
+    let cmd = rename_job(
+        dir,
+        lib,
+        json!(["src/calc.rs", "src/lib.rs"]),
+        json!({"path":"src/calc.rs","line":1,"column":15,"new_name":"quantity"}),
+    );
+    let before = git(dir, &["diff", "HEAD"]);
+    let mut host = Session::connect(cmd);
+    let first = approved(&mut host, "run_command");
+    let patch = approved(&mut host, "apply_patch_set");
+    let edits = patch["action"]["arguments"]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 2);
+    assert_eq!(
+        edits[1]["new_text"],
+        "pub fn total()->i32 { /*😀*/ calc::quantity()+calc::quantity()+answer() }\r\n"
+    );
+    let second = approved(&mut host, "run_command");
+    assert_ne!(first["ticket"], second["ticket"]);
+    let result = host.event("result");
+    host.finish(None);
+    assert_eq!(result["report"]["status"], "succeeded");
+    assert_eq!(
+        result["report"]["rename"],
+        json!({"sites":3,"old_name":"answer","new_name":"quantity","inverse_verified":true})
+    );
+    assert_eq!(result["approvals"], json!({"checks":2,"patches":1}));
+    assert_eq!(git(dir, &["diff", "HEAD"]), before);
+    fs::write(dir.join("rename.patch"), result["patch"].as_str().unwrap()).unwrap();
+    git(dir, &["apply", "--check", "rename.patch"]);
+    git(dir, &["apply", "rename.patch"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        lib.replace("calc::answer", "calc::quantity")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("src/calc.rs")).unwrap(),
+        SOURCE.replace("answer", "quantity")
+    );
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_does_not_offer_a_partial_patch_for_protected_callers() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let cmd = rename_job(
+        dir,
+        "mod calc; pub fn go()->i32 { calc::answer() }\n",
+        json!(["src/calc.rs"]),
+        json!({"path":"src/calc.rs","line":1,"column":15,"new_name":"quantity"}),
+    );
+    Session::connect(cmd).finish(Some("rename touches non-editable file"));
+    assert_eq!(fs::read_to_string(dir.join("src/calc.rs")).unwrap(), SOURCE);
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_withholds_patch_when_new_name_is_shadowed_despite_successful_compile() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let lib = "pub fn go()->i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+    let cmd = rename_job(
+        dir,
+        lib,
+        json!(["src/lib.rs"]),
+        json!({"path":"src/lib.rs","line":2,"column":9,"new_name":"b"}),
+    );
+    let mut host = Session::connect(cmd);
+    approved(&mut host, "run_command");
+    approved(&mut host, "apply_patch_set");
+    approved(&mut host, "run_command");
+    host.finish(Some("rename changed symbol bindings"));
+    assert_eq!(fs::read_to_string(dir.join("src/lib.rs")).unwrap(), lib);
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_rejection_stops_after_baseline_and_never_exports() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let cmd = rename_job(
+        dir,
+        "mod calc;\n",
+        json!(["src/calc.rs"]),
+        json!({"path":"src/calc.rs","line":1,"column":15,"new_name":"quantity"}),
+    );
+    let mut host = Session::connect(cmd);
+    let first = approved(&mut host, "run_command");
+    let patch = host.event("approval.request");
+    assert_ne!(first["ticket"], patch["ticket"]);
+    host.send(json!({"approve":first["ticket"]}));
+    host.finish(Some("host rejected action"));
+    assert_eq!(fs::read_to_string(dir.join("src/calc.rs")).unwrap(), SOURCE);
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and Linux namespaces"]
+fn planner_gets_exact_read_only_rename_edits_and_passes_them_to_review() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let consumer = "mod calc; pub fn value()->i32 { calc::answer() }\n";
+    fs::write(dir.join("src/lib.rs"), consumer).unwrap();
+    git(dir, &["add", "src/lib.rs"]);
+    git(dir, &["commit", "-qm", "ordinary caller"]);
+    let cmd = command(dir, "--stdio", "src/calc.rs");
+    let job_path = dir.join("job.json");
+    let mut job: Value = serde_json::from_slice(&fs::read(&job_path).unwrap()).unwrap();
+    job["semantic"] = json!(true);
+    job["editable"] = json!(["src/lib.rs", "src/calc.rs"]);
+    fs::write(job_path, job.to_string()).unwrap();
+    let mut host = Session::spawn(cmd);
+    host.step("suggest","rust_semantic",json!({"action":"rename_edits","path":"src/calc.rs","line":1,"column":14,"new_name":"lookup"}));
+    let output = host.output();
+    assert_eq!(output["sites"], 2);
+    assert_eq!(output["read_only"], true);
+    assert_eq!(
+        output["edits"][0]["new_text"],
+        SOURCE.replace("answer", "lookup")
+    );
+    assert_eq!(
+        output["edits"][1]["new_text"],
+        consumer.replace("answer", "lookup")
+    );
+    host.edit(output["edits"].clone());
+    let patch = host.event("approval.request");
+    assert_eq!(patch["action"]["arguments"]["edits"], output["edits"]);
+    host.send(json!({}));
+    host.finish(Some("host rejected action"));
+    assert_eq!(fs::read_to_string(dir.join("src/calc.rs")).unwrap(), SOURCE);
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_failed_compile_from_unresolved_macro_use_cannot_export() {
+    // This analyzer has no sysroot macros. The original and final compiler
+    // checks remain mandatory even when every reported reference was edited.
+    let tmp = checkout();
+    let dir = tmp.path();
+    let lib = "mod calc; const _: () = assert!(calc::answer() == 41);\n";
+    let cmd = rename_job(
+        dir,
+        lib,
+        json!(["src/calc.rs"]),
+        json!({"path":"src/calc.rs","line":1,"column":14,"new_name":"quantity"}),
+    );
+    let mut host = Session::connect(cmd);
+    approved(&mut host, "run_command");
+    approved(&mut host, "apply_patch_set");
+    approved(&mut host, "run_command");
+    let result = host.event("result");
+    assert_ne!(result["report"]["status"], "succeeded");
+    assert!(result.get("patch").is_none());
+    host.finish(Some("goal not verified"));
+    assert_eq!(fs::read_to_string(dir.join("src/calc.rs")).unwrap(), SOURCE);
+}
+
+#[test]
+#[ignore = "requires rust-analyzer and isolated rustc"]
+fn rename_failed_baseline_never_requests_write() {
+    let tmp = checkout();
+    let dir = tmp.path();
+    let cmd = rename_job(
+        dir,
+        "mod calc; compile_error!(\"red\");\n",
+        json!(["src/calc.rs"]),
+        json!({"path":"src/calc.rs","line":1,"column":14,"new_name":"quantity"}),
+    );
+    let mut host = Session::connect(cmd);
+    approved(&mut host, "run_command");
+    let result = host.event("result");
+    assert_ne!(result["report"]["status"], "succeeded");
+    assert!(result.get("patch").is_none());
+    host.finish(Some("goal not verified"));
+}

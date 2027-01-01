@@ -146,7 +146,7 @@ async fn handshake(listener: &TcpListener, session: &str) -> Result<()> {
     assert!(!headers.contains("mcp-session-id:"));
     assert!(!headers.contains("mcp-protocol-version:"));
     send(&mut socket,200,&format!("Content-Type: application/json\r\nMCP-Session-Id: {session}\r\n"),
-    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}}}"#).await?;
+    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{},"prompts":{"listChanged":true}}}}"#).await?;
     let (mut socket, headers, notify) = receive(listener).await?;
     assert_eq!(notify["method"], "notifications/initialized");
     assert!(headers.contains(&format!("mcp-session-id: {session}")));
@@ -486,3 +486,6 @@ async fn oauth_client_credentials_flow() -> Result<()> {
 
 #[path = "lifecycle.rs"]
 mod lifecycle;
+
+#[path = "prompts.rs"]
+mod prompts;

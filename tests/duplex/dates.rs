@@ -169,3 +169,144 @@ async fn correction_needs_an_independent_wake_and_never_exposes_ambient_dates() 
         assert!(seen.try_recv().is_err());
     }
 }
+
+fn times(c: &mut Value) {
+    c["realtime"]["mandarin"] = json!(true);
+    c["realtime"]["confirm_times"] = json!(true);
+}
+
+#[tokio::test]
+async fn clock_correction_is_the_only_turn_even_with_speculation_requested() {
+    let (f, mut ws, mut seen) = configured_preview_server(true, times).await;
+    send(
+        &mut ws,
+        json!({"type":"speech.start","discussion_only":true,
+                "speculative_reply":true,"confirm_times":false}),
+    )
+    .await;
+    let first = expect(&mut ws, "speech.started").await["utterance"].clone();
+    let p = partial(&mut ws, &first, "明天 上 午 九 点 开会").await;
+    assert!(p.get("revision").is_none());
+    let p = partial(&mut ws, &first, "明天下午九点开会").await;
+    assert_eq!(p["time_conflict"], true);
+    assert!(
+        timeout(Duration::from_millis(320), seen.recv())
+            .await
+            .is_err()
+    );
+    finish(&mut ws, &first, "明天下午九点开会吗").await;
+    let hold = expect(&mut ws, "speech.time_required").await;
+    assert_eq!(hold["reason"], "partial_mismatch");
+    assert_eq!(hold["choices"], json!(["09:00", "21:00"]));
+    assert_eq!(hold["can_select"], true);
+    assert_eq!(f.get("/v1/aif/tasks").await["tasks"], json!([]));
+    assert!(seen.try_recv().is_err());
+    let second = start(&mut ws, true).await;
+    finish(&mut ws, &second, "改 成 上 午 九 点。").await;
+    let fixed = expect(&mut ws, "speech.final").await;
+    assert_eq!(fixed["corrects"], first);
+    assert_eq!(fixed["time_resolution"], "selected");
+    assert_eq!(fixed["text"], "明天上午九点开会吗");
+    through(&mut ws, "turn.done").await;
+    let request = seen.try_recv().unwrap();
+    assert_eq!(*last(&request), fixed["text"]);
+    assert!(!request.to_string().contains("下午九点"));
+    assert!(seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn simultaneous_day_and_clock_conflict_requires_a_complete_new_request() {
+    let (f, mut ws, mut seen) = configured_preview_server(true, |c| {
+        enable(c);
+        times(c);
+    })
+    .await;
+    for (chat, answer) in [
+        (true, "改成明天"),
+        (true, "确认上午九点"),
+        (false, "更正为上午九点开会"),
+        (false, "更正为明天上午九点开会吗"),
+    ] {
+        let first = start(&mut ws, chat).await;
+        partial(&mut ws, &first, "明天上午九点删除草稿").await;
+        finish(&mut ws, &first, "今天上午十点删除草稿").await;
+        let hold = expect(&mut ws, "speech.time_required").await;
+        assert_eq!(hold["date_conflict"], true);
+        assert_eq!(hold["can_select"], false);
+        assert_eq!(hold["choices"], json!(["09:00", "10:00"]));
+        assert!(seen.try_recv().is_err());
+        let id = start(&mut ws, true).await;
+        finish(&mut ws, &id, answer).await;
+        if answer.ends_with('吗') {
+            let fixed = expect(&mut ws, "speech.final").await;
+            assert_eq!(fixed["corrects"], first);
+            assert_eq!(fixed["time_resolution"], "restated");
+            through(&mut ws, "turn.done").await;
+            let request = seen.try_recv().unwrap();
+            assert_eq!(last(&request), "明天上午九点开会吗");
+            assert!(!request.to_string().contains("删除"));
+        } else {
+            expect(&mut ws, "speech.ignored").await;
+        }
+        assert!(seen.try_recv().is_err());
+    }
+    assert_eq!(f.get("/v1/aif/operations").await["operations"], json!([]));
+}
+
+#[tokio::test]
+async fn clock_request_does_not_survive_a_stop_or_accept_one_of_multiple_slots() {
+    let (f, mut ws, mut seen) = configured_preview_server(true, times).await;
+    for stop in [false, true] {
+        let first = start(&mut ws, true).await;
+        partial(&mut ws, &first, "明天上午九点开会").await;
+        let words = if stop {
+            "明天上午十点开会"
+        } else {
+            "明天上午九点到十点开会"
+        };
+        finish(&mut ws, &first, words).await;
+        let hold = expect(&mut ws, "speech.time_required").await;
+        assert_eq!(hold["can_select"], stop);
+        if stop {
+            let id = start(&mut ws, true).await;
+            finish(&mut ws, &id, "取消").await;
+            expect(&mut ws, "speech.final").await;
+            expect(&mut ws, "stopped").await;
+        } else {
+            assert_eq!(hold["reason"], "multiple_times");
+        }
+        let id = start(&mut ws, true).await;
+        finish(&mut ws, &id, "确认上午九点").await;
+        assert_eq!(
+            expect(&mut ws, "speech.ignored").await["reason"],
+            "invalid_time_selection"
+        );
+    }
+    assert!(seen.try_recv().is_err());
+    assert_eq!(f.get("/v1/aif/tasks").await["tasks"], json!([]));
+}
+
+#[tokio::test]
+async fn misrecognized_restatement_with_clock_cannot_fall_through_to_a_new_turn() {
+    let (f, mut ws, mut seen) = configured_preview_server(true, times).await;
+    let first = start(&mut ws, false).await;
+    finish(&mut ws, &first, "明天上午九点和下午三点都有会议").await;
+    let hold = expect(&mut ws, "speech.time_required").await;
+    assert_eq!(hold["can_select"], false);
+    let second = start(&mut ws, false).await;
+    finish(&mut ws, &second, "更更位明天上午九点摊柜").await;
+    assert_eq!(
+        expect(&mut ws, "speech.ignored").await["reason"],
+        "explicit_time_restatement_required"
+    );
+    assert!(seen.try_recv().is_err());
+    assert_eq!(f.get("/v1/aif/tasks").await["tasks"], json!([]));
+    let third = start(&mut ws, true).await;
+    finish(&mut ws, &third, "重新说，明天上午九点开会吗").await;
+    let fixed = expect(&mut ws, "speech.final").await;
+    assert_eq!(fixed["time_resolution"], "restated");
+    assert_eq!(fixed["corrects"], first);
+    through(&mut ws, "turn.done").await;
+    assert_eq!(last(&seen.try_recv().unwrap()), "明天上午九点开会吗");
+    assert!(seen.try_recv().is_err());
+}

@@ -317,3 +317,56 @@ fn registry_dependency_with_same_name_is_not_a_local_edge() {
     assert_eq!(info["workspace"]["packages"]["orders"]["affected"], false);
     assert_eq!(info["workspace"]["packages"]["orders"]["local"], json!([]));
 }
+
+#[test]
+#[ignore = "requires rust-analyzer, isolated Cargo and Linux namespaces"]
+fn rename_across_real_packages_keeps_external_api_and_runs_locked_contract_twice() {
+    let d = workspace();
+    let root = d.path();
+    let consumer = "orders/src/lib.rs";
+    fs::write(
+        root.join(TARGET),
+        "pub fn boxes(n:u32)->u32 { n.div_ceil(12) }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(consumer),
+        "pub fn cases(n:u32)->u32 { packing::boxes(n) }\n",
+    )
+    .unwrap();
+    git(root, &["add", TARGET, consumer]);
+    git(root, &["commit", "-qm", "preserve order API"]);
+    let mut config = job(root);
+    config["semantic"] = json!(true);
+    config["editable"] = json!([TARGET, consumer]);
+    let mut cmd = run(root, "--rename", config);
+    cmd.arg(json!({"path":TARGET,"line":1,"column":8,"new_name":"units"}).to_string());
+    let mut host = Session::connect(cmd);
+    for name in ["run_command", "apply_patch_set", "run_command"] {
+        let req = host.event("approval.request");
+        assert_eq!(req["action"]["tool"], name, "{req}");
+        if name == "run_command" {
+            assert_eq!(req["action"]["name"], "cargo_test");
+        } else {
+            assert_eq!(
+                req["action"]["arguments"]["edits"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        host.send(json!({"approve":req["ticket"]}));
+    }
+    let result = host.event("result");
+    host.finish(None);
+    assert_eq!(result["report"]["status"], "succeeded");
+    assert_eq!(result["report"]["rename"]["inverse_verified"], true);
+    assert_eq!(result["report"]["rename"]["sites"], 2);
+    assert_eq!(result["approvals"], json!({"checks":2,"patches":1}));
+    assert_eq!(git(root, &["diff", "HEAD"]), "");
+    let patch = result["patch"].as_str().unwrap();
+    assert!(patch.contains("packing::units(n)") && !patch.contains("contract.rs"));
+    fs::write(root.join("rename.patch"), patch).unwrap();
+    git(root, &["apply", "--check", "rename.patch"]);
+}

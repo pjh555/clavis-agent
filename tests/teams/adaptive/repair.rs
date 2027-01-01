@@ -1,5 +1,6 @@
 //! A real missing input can be replaced without redrawing the edit graph.
 use super::*;
+mod diagnostic;
 
 fn call(name: &str, args: Value) -> Value {
     json!({"choices":[{"message":{"role":"assistant","content":null,
@@ -13,7 +14,12 @@ pub(super) fn respond(b: &Value) -> Option<Value> {
     let tool = b["tools"][0]["function"]["name"].as_str()?;
     if let Some(path) = content.lines().next()?.strip_prefix("read-source ") {
         if messages.len() == 2 {
-            return Some(call("read_file", json!({"path":path})));
+            let target = if path == "from-index" {
+                handoff(&messages[1]).as_array()?.last()?["reply"].clone()
+            } else {
+                json!(path)
+            };
+            return Some(call("read_file", json!({"path":target})));
         }
         let report: Value = serde_json::from_str(messages.last()?["content"].as_str()?).unwrap();
         return Some(
@@ -31,8 +37,11 @@ pub(super) fn respond(b: &Value) -> Option<Value> {
             {"id":"notes","role":"discuss","task":"private","depends_on":[]},
             {"id":"source","role":"primary","task":"read-source missing","depends_on":[]},
             {"id":"report","role":"discuss","task":"merge","depends_on":["editor"]}]});
-        if case == "partial" || case == "batch" {
+        if matches!(case, "partial" | "batch" | "diag-batch") {
             plan["subagents"][1] = json!({"id":"notes","role":"primary","task":"read-source missing2","depends_on":[]});
+        }
+        if case == "diag-resume" {
+            plan["subagents"][2]["depends_on"] = json!(["notes"]);
         }
         if case == "unrelated" {
             plan["subagents"][0]["depends_on"] = json!(["notes"]);
@@ -41,6 +50,9 @@ pub(super) fn respond(b: &Value) -> Option<Value> {
         return Some(call(tool, plan));
     }
     let mut args = json!({"replacements":[{"failed_id":"source","id":"backup","role":"archive","task":"read-source fallback"}]});
+    if let Some(case) = case.strip_prefix("diag-") {
+        return Some(call(tool, diagnostic::proposal(case, &input, args)));
+    }
     let read = &mut args["replacements"][0];
     match case {
         "escalate" => read["role"] = json!("writer"),

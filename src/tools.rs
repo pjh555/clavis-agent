@@ -266,6 +266,12 @@ fn memory_tools() -> Vec<Value> {
     vec![
         json!({"name":"recall_memory","permission":"memory","risk":"read","description":"Rank stored facts for the current agent and namespace. Use short keywords. Omit namespace to use the active scope.","parameters":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string","maxLength":128}},"required":["query"]}}),
         json!({"name":"remember","permission":"memory","risk":"write","description":"Remember a non-sensitive fact only on explicit user request. Omit namespace to use the active scope.","parameters":{"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","minLength":1,"maxLength":32768},"namespace":{"type":"string","maxLength":128},"ttl_days":{"type":"number","minimum":0,"maximum":36500}},"required":["key","value"]}}),
+        json!({"name":"list_skill_resources","permission":"skills","risk":"read",
+            "description":"List one enabled skill directory without reading contents. Directory defaults to references. Also accepts assets, scripts and subdirectories. Pass next_after as after for the next page.",
+            "parameters":{"type":"object","properties":{
+                "expected_generation":{"type":"string"},"name":{"type":"string"},
+                "directory":{"type":"string","maxLength":1024},"after":{"type":"string","maxLength":255},
+                "limit":{"type":"integer","minimum":1,"maximum":32}},"required":["name"]}}),
         json!({"name":"read_skill_resource","permission":"skills","risk":"read","description":"Read a text resource relative to an enabled skill directory. Never executes code.","parameters":{"type":"object","properties":{"expected_generation":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"}},"required":["name","path"]}}),
         json!({"name":"load_skill","permission":"skills","risk":"read","description":"Load enabled instructions by name","parameters":{"type":"object","properties":{"expected_generation":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}),
     ]

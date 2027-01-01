@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
         }
         [mode, root] if mode == "--index" => return emit(index::cli(root, None)?),
         [mode, root, query] if mode == "--query" => return emit(index::cli(root, Some(query))?),
+        [mode, path, _] if mode == "--rename" => (path, None),
         [mode, path] if mode == "--inspect" => (path, None),
         [mode, path] if mode == "--stdio" => (path, Some(Arc::new(host_model))),
         [mode, provider, path] if mode == "--provider" => {
@@ -36,7 +37,7 @@ async fn main() -> Result<()> {
             (path, None)
         }
         _ => bail!(
-            "usage: clavis-repo (--inspect | --stdio | --provider CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON"
+            "usage: clavis-repo (--inspect | --stdio | --provider CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON | --rename JOB.json JSON"
         ),
     };
     let mut job: Job = serde_json::from_slice(&fs::read(manifest)?)?;
@@ -81,6 +82,11 @@ async fn main() -> Result<()> {
     };
     config["execution"] = json!({"enabled":true,"sandbox":job.sandbox,"commands":{(name):check}});
     config["permissions"]["native"] = json!(true);
+    let rename = if args[0] == "--rename" {
+        Some(index::semantic::Rename::prepare(&repo, &job, &root, &args[2]).await?)
+    } else {
+        None
+    };
     let symbols = index::tool(&repo, &job, &root)?;
     let mut native = vec![symbols];
     let mut tools = vec![
@@ -92,17 +98,20 @@ async fn main() -> Result<()> {
         "apply_patch_set",
         "run_command",
     ];
-    if job.semantic {
+    if job.semantic && rename.is_none() {
         native.push(index::semantic::tool(&repo, &job, &root)?);
         tools.push("rust_semantic");
     }
     let app = Harness::open(&path, config, native, model)?;
-    let message = prompt(&job, workspace.as_ref(), name)?;
-    let mut result = app
-        .run(json!({"planning":true,"durable":true,"message":message,
+    let mut result = if let Some(plan) = &rename {
+        plan.run(&app, name).await?
+    } else {
+        let message = prompt(&job, workspace.as_ref(), name)?;
+        app.run(json!({"planning":true,"durable":true,"message":message,
         "required_changes":job.editable,"required_commands":[name],"allowed_commands":[name],
         "allowed_tools":tools}))
-        .await?;
+            .await?
+    };
     let mut checks = 0;
     let mut patches = 0;
     while result["status"] == "waiting_approval" {
@@ -162,6 +171,10 @@ async fn main() -> Result<()> {
         !job.cargo() || checks >= 2,
         "Cargo requires both baseline and final test receipts"
     );
+    if let Some(plan) = rename {
+        ensure!(checks == 2 && patches == 1, "missing rename approvals");
+        result["rename"] = plan.verify().await?;
+    }
     let patch = repo.export(&job, &root, temp.path())?;
     emit(
         json!({"type":"result","commit":repo.head,"changed":job.editable,"workspace":workspace,"approvals":{"checks":checks,"patches":patches},"patch":patch,"report":result}),
@@ -174,7 +187,7 @@ fn prompt(job: &Job, workspace: Option<&Workspace>, check: &str) -> Result<Strin
         job.goal, job.editable
     );
     if job.semantic {
-        message.push_str("\nUse rust_semantic with a 1-based line and character column to resolve typed calls and references. Analysis covers selected local crates only; always check actual tests.");
+        message.push_str("\nUse rust_semantic with a 1-based line and character column to resolve typed calls and references. For plain identifier changes, rename_edits provides exact edits for preview_patch_set. Analysis covers selected local crates only. Always check actual tests.");
     }
     if let Some(graph) = workspace {
         message.push_str("\nFirst run cargo_test on the unchanged workspace before attempting any edit. Use run_command with name cargo_test. If it fails, inspect the failed test and its implementation, fix the cause without disabling tests or changing expected values, then rerun the entire suite. Replan from new diagnostics until it passes or report a blocker.");

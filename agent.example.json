@@ -29,6 +29,7 @@
     "speculative_reply": false,
     "mandarin": false,
     "confirm_dates": false,
+    "confirm_times": false,
     "early_wake": false,
     "require_wake_word": false,
     "streaming_tts": false,

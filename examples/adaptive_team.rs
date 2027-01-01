@@ -81,8 +81,8 @@ async fn scripted(req: ModelRequest) -> Result<Value> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args == ["--before-edit"] {
-        return repair::demo().await;
+    if args == ["--before-edit"] || args == ["--diagnose-before-edit"] {
+        return repair::demo(args == ["--diagnose-before-edit"]).await;
     }
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");
@@ -94,7 +94,9 @@ async fn main() -> Result<()> {
             config["models"] = provider.get("models").context("missing models")?.clone();
             None
         }
-        _ => bail!("usage: clavis-adaptive-team [--provider config.json | --before-edit]"),
+        _ => bail!(
+            "usage: clavis-adaptive-team [--provider config.json | --before-edit | --diagnose-before-edit]"
+        ),
     };
     let offline = model.is_some();
     let app = Harness::open(&state, config, vec![], model)?;

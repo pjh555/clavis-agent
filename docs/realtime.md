@@ -61,6 +61,8 @@
 
 可选的 [日期冲突与口头更正](mandarin.md#日期冲突与口头更正) 由宿主设置 `realtime.mandarin=true` 和 `realtime.confirm_dates=true`。当 `session.ready.confirm_dates=true` 时，半句预判和推测回复都关闭。收到 `speech.date_required` 后应展示确认提示，此句不会启动新回合，无需等待 `turn.done`。下一句需使用新的语句编号。更正成功时 `speech.final.corrects` 指向旧编号，`text` 给出实际提交的内容。
 
+[钟点冲突与口头更正](mandarin.md#钟点冲突与口头更正) 可独立开启。设置 `realtime.mandarin=true` 与 `realtime.confirm_times=true` 后，检查 `session.ready.confirm_times`。半句预判和推测回复关闭，`speech.time_required` 表示此句暂停派发。请展示 `prompt` 与 `choices`，依照 `can_select` 和 `date_conflict` 引导用户选择或重述。更正成功会在 `speech.final` 返回 `time_resolution` 和 `corrects`。
+
 ## 0.4 可选的半句语义预判
 
 默认只回显中间转写。若愿意将尚未说完的文字交给已配置的语言模型，请在本地配置中设置 `realtime.preview=true` 并重启。连接时 `session.ready.preview_available` 表示服务端开关。还需在当次 `speech.start` 中显式设置 `preview=true`。使用 `audio.start` 时仅 `source=pcm` 且 `transcriber=client` 接收外部中间文字。单独在 `speech.partial` 中添加开关无效。

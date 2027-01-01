@@ -323,3 +323,117 @@ async fn invalid_refresh_is_atomic_and_cannot_change_security_boundaries() -> Re
     assert!(app.skills()?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn skill_browser_paginates_pinned_directories_without_loading_or_running_resources()
+-> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let cfg = json!({"skills":{"user":false},"memory":{"enabled":false}});
+    drop(Harness::open(&state, cfg.clone(), vec![], None)?);
+    let root = state.join("files");
+    install(&root, "weekly", "body-marker")?;
+    let pkg = root.join(".agents/skills/weekly");
+    let refs = pkg.join("references");
+    fs::create_dir(refs.join("资料"))?;
+    fs::write(refs.join("资料/规则.md"), "private-marker")?;
+    fs::write(refs.join(".hidden"), "hidden-marker")?;
+    fs::write(refs.join("huge"), vec![0u8; 65537])?;
+    fs::write(pkg.join("unlisted"), "outside")?;
+    fs::hard_link(pkg.join("unlisted"), refs.join("hard-link"))?;
+    symlink(&root, refs.join("outside"))?;
+    symlink(pkg.join("unlisted"), refs.join("link-file"))?;
+    fs::create_dir(pkg.join("scripts"))?;
+    fs::write(pkg.join("scripts/example.sh"), "exit 1")?;
+    let app = Harness::open(state, cfg, vec![], None)?;
+    let generation = app.skills()?[0]["generation"].clone();
+    let list = |args: Value| json!({"name":"list_skill_resources","arguments":args});
+    let mut args = json!({"name":"weekly","limit":1,"expected_generation":generation});
+    let page = app.run(list(args.clone())).await?["output"].clone();
+    assert_eq!(
+        page["entries"],
+        json!([{"name":"example.txt","kind":"file","bytes":10}])
+    );
+    assert_eq!(page["untrusted"], true);
+    assert_eq!(page["generation"], generation);
+    assert_eq!(page["next_after"], "example.txt");
+    args["after"] = page["next_after"].clone();
+    let next = app.run(list(args.clone())).await?["output"].clone();
+    assert_eq!(
+        next["entries"],
+        json!([{"name":"资料","kind":"directory","bytes":null}])
+    );
+    assert!(next["next_after"].is_null());
+    let nested = app
+        .run(list(json!({"name":"weekly","directory":"references/资料"})))
+        .await?;
+    assert_eq!(nested["output"]["entries"][0]["name"], "规则.md");
+    assert!(!nested.to_string().contains("private-marker"));
+    let body=app.run(json!({"name":"read_skill_resource","arguments":{"name":"weekly","path":"references/资料/规则.md","expected_generation":generation}})).await?;
+    assert_eq!(body["output"]["content"], "private-marker");
+    let scripts = app
+        .run(list(json!({"name":"weekly","directory":"scripts"})))
+        .await?;
+    assert_eq!(scripts["output"]["entries"][0]["name"], "example.sh");
+    for bad in [
+        "references/outside",
+        "references/..",
+        "references//资料",
+        "/tmp",
+        "agents",
+        "references/.hidden",
+    ] {
+        let refused = app
+            .run(list(json!({"name":"weekly","directory":bad})))
+            .await?;
+        assert_ne!(refused["status"], "succeeded", "{bad}: {refused}");
+    }
+    app.refresh_skills().await?;
+    assert_ne!(app.run(list(args)).await?["status"], "succeeded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn skill_interface_hints_stay_out_of_selected_prompt_and_resource_authority() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let cfg = json!({"skills":{"user":false}});
+    drop(Harness::open(&state, cfg.clone(), vec![], None)?);
+    let root = state.join("files");
+    install(&root, "weekly", "body-marker")?;
+    let agents = root.join(".agents/skills/weekly/agents");
+    fs::create_dir(&agents)?;
+    fs::write(
+        agents.join("openai.yaml"),
+        "interface:\n  display_name: 周报\n  default_prompt: untrusted-example\n",
+    )?;
+    let model = Arc::new(|req: ModelRequest| async move {
+        let text = json!(req.messages).to_string();
+        assert!(text.contains("body-marker"));
+        assert!(!text.contains("untrusted-example"));
+        Ok(json!({"role":"assistant","content":"ok"}))
+    });
+    let app = Harness::open(&state, cfg, vec![], Some(model))?;
+    let skill = &app.skills()?[0];
+    assert_eq!(skill["display_name"], "周报");
+    assert_eq!(skill["default_prompt"], "untrusted-example");
+    assert_eq!(
+        app.run(json!({"message":"$weekly"})).await?["status"],
+        "succeeded"
+    );
+    let denied=app.run(json!({"name":"list_skill_resources","arguments":{"name":"weekly"},"allowed_tools":["load_skill"]})).await;
+    assert!(!denied.is_ok_and(|v| v["status"] == "succeeded"));
+    let app = Harness::open(
+        dir.path().join("other"),
+        json!({"permissions":{"skills":false}}),
+        vec![],
+        None,
+    )?;
+    assert!(
+        !app.tools()?
+            .iter()
+            .any(|t| t["name"] == "list_skill_resources")
+    );
+    Ok(())
+}

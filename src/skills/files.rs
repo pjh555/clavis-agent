@@ -109,6 +109,37 @@ impl Directory {
         dirs.sort();
         Ok(dirs)
     }
+    /// Enumerate a single pinned resource directory. Inspect children using
+    /// O_PATH so a FIFO, device or malicious link is never opened for reading.
+    pub fn resources(&self, directory: &str, cap: u64) -> Result<Vec<(String, Option<u64>)>> {
+        let dir = self.child(directory)?;
+        let mut entries = vec![];
+        for (i, item) in Dir::read_from(&dir.0)?.enumerate() {
+            ensure!(i < 1026, "skill directory exceeds scan limit");
+            let item = item?;
+            let Ok(name) = item.file_name().to_str() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name.contains('\\')
+                || name.chars().any(char::is_control)
+                || directory.len() + 1 + name.len() > 1024
+            {
+                continue;
+            }
+            let Ok(fd) = dir.open(name, OFlags::PATH) else {
+                continue;
+            };
+            let meta = fd.metadata()?;
+            if meta.is_dir() {
+                entries.push((name.to_owned(), None));
+            } else if meta.is_file() && meta.nlink() == 1 && meta.len() <= cap {
+                entries.push((name.to_owned(), Some(meta.len())));
+            }
+        }
+        entries.sort_unstable();
+        Ok(entries)
+    }
     pub fn text(&self, path: &str, limit: usize) -> Result<(String, Stamp)> {
         let file = self
             .open(path, OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK)

@@ -21,11 +21,12 @@ agent_pid=$!
 ```bash
 ./bin/clavisctl skills
 ./bin/clavisctl call load_skill '{"name":"weekly-brief"}'
+./bin/clavisctl call list_skill_resources '{"name":"weekly-brief","directory":"references"}'
 ./bin/clavisctl call read_skill_resource '{"name":"weekly-brief","path":"references/format.md"}'
 kill "$agent_pid"
 ```
 
-第一条列出文件技能元数据。第二条返回正文。第三条只读取指定的文本参考资料。若要用真实模型，请先启用模型配置并重新启动服务。调用时可用单引号保留技能名中的美元符号。
+第一条列出文件技能元数据。第二条返回正文。第三条列出参考资料，第四条只读取指定的文本。若要用真实模型，请先启用模型配置并重新启动服务。调用时可用单引号保留技能名中的美元符号。
 
 ```bash
 ./bin/clavisctl chat '$weekly-brief 本周已完成 3 项迁移，周五等待回归验收。'
@@ -123,3 +124,16 @@ dependencies:
 - 资源路径必须位于 `references/`、`assets/` 或 `scripts/` 下。单次最多读取 64 KiB UTF-8 文本。拒绝绝对路径、隐藏路径、目录回退、符号链接、硬链接、二进制内容及特殊文件。脚本只作为文本读取。
 - 技能文本以不受信任的数据传给模型。文件技能的正文独立于用户输入和历史存储，普通工具返回内容仍可能进入当前回合的审批检查点。技能描述和资源中不要放入密钥或不应外发的内容。
 - 运行时通过 Linux `openat2` 精确限制包目录内的文件读取。变更后的 `SKILL.md` 在重新索引前无法以旧索引加载。所关联的外部工具和命令仍需单独配置、授权及审批。
+
+## 逐层查找资料
+
+当正文提到“查阅本周模板”却未给出文件名时，先调用 `list_skill_resources`。默认列出 `references`，也可选择 `assets`、`scripts` 或它们的子目录。示例从已安装的 weekly-brief 读取一页元数据。
+
+```bash
+./bin/clavisctl call list_skill_resources '{"name":"weekly-brief","directory":"references","limit":8}'
+```
+
+- 每项含 `name`、`kind` 和 `bytes`。目录的大小为 null。文件名按字典序排列。一次最多检查 1,024 个子项，每页默认 16 项，上限 32 项，条目 JSON 预算为 8 KiB。
+- 当 `next_after` 非空时，把它作为同一目录下一次调用的 `after`。列目录与读取正文各自检查权限。列表和读取都可用 `expected_generation` 锁定技能清单版本。资料按调用时的目录状态查询，分页期间增删的文件可能需要从头查询。
+- 隐藏条目、软链接、多硬链接文件、特殊文件和超过 64 KiB 的文件不出现在列表内。列出文件不会读取正文或执行脚本。读取时仍校验 UTF-8、路径和文件状态。文件名、内容与路径均按不可信输入处理。
+- `agents/openai.yaml` 可提供 `interface.display_name` 和 `interface.default_prompt`，分别最多 64 与 1,024 个字符。它们通过 `skills` 目录提供给宿主，不会自动进入选择技能的模型提示。无效的可选展示值会被忽略，权限、正文和来源优先级规则保持不变。
