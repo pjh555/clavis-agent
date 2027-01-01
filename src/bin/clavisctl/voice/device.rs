@@ -115,7 +115,9 @@ impl Devices {
                 (self.source.trim(), self.sink.trim())
             }
             [source, sink] => (source.as_str(), sink.as_str()),
-            _ => bail!("usage: clavisctl voice-live [--aec] [SOURCE SINK]"),
+            _ => {
+                bail!("usage: clavisctl voice-live [--aec | --native [--auto-route]] [SOURCE SINK]")
+            }
         };
         ensure!(
             names(&self.sources).contains(&source),
@@ -142,7 +144,7 @@ pub(in super::super) async fn devices() -> Result<()> {
     Ok(())
 }
 
-fn start(name: &str, record: bool) -> Result<Child> {
+fn start(name: &str, record: bool, native: bool) -> Result<Child> {
     let mut cmd = pulse(PACAT);
     cmd.args([
         "--raw",
@@ -154,8 +156,15 @@ fn start(name: &str, record: bool) -> Result<Child> {
     ])
     .arg(format!("--device={name}"));
     if record {
-        cmd.args(["--record", "--rate=16000"])
-            .stdout(Stdio::piped());
+        cmd.args([
+            "--record",
+            if native {
+                "--rate=24000"
+            } else {
+                "--rate=16000"
+            },
+        ])
+        .stdout(Stdio::piped());
     } else {
         cmd.args(["--playback", "--rate=24000"])
             .stdin(Stdio::piped());
@@ -172,21 +181,67 @@ async fn stop(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-async fn prepare(cfg: ClientConfig, args: &[String]) -> Result<(String, String, LiveSocket)> {
+async fn prepare(
+    cfg: ClientConfig,
+    args: &[String],
+    native: bool,
+    route: bool,
+) -> Result<(String, String, LiveSocket)> {
     let devices = Devices::discover().await?;
     let (source, sink) = devices.select(args)?;
-    let socket = open(cfg).await?;
+    let socket = if native {
+        let (mut socket, ready) = connect_live(cfg).await?;
+        ensure!(
+            ready["native_available"] == true,
+            "enable voice.native first"
+        );
+        let command = json!({"type":"native.start","auto_route":route});
+        timeout(
+            Duration::from_secs(5),
+            socket.send(Message::Text(command.to_string().into())),
+        )
+        .await??;
+        let Some(Ok(Message::Text(raw))) = timeout(Duration::from_secs(15), socket.next()).await?
+        else {
+            bail!("native startup failed")
+        };
+        let ready = decode_event(&raw)?;
+        ensure!(
+            ready["type"] == "native.started"
+                && ready["rate"] == 24000
+                && ready["format"] == "pcm16le"
+                && ready["channels"] == 1
+                && (if route {
+                    matches!(ready["routing"].as_str(), Some("model" | "rules"))
+                } else {
+                    ready["routing"] == "off"
+                }),
+            "unexpected native session"
+        );
+        socket
+    } else {
+        open(cfg).await?
+    };
     Ok((source.to_owned(), sink.to_owned(), socket))
 }
 
 pub(in super::super) async fn live(cfg: ClientConfig, args: &[String]) -> Result<()> {
+    let (native, route, args) = match args {
+        [flag, opt, rest @ ..] if flag == "--native" && opt == "--auto-route" => (true, true, rest),
+        [flag, rest @ ..] if flag == "--native" => (true, false, rest),
+        _ => (false, false, args),
+    };
+    ensure!(
+        !native || args.first().is_none_or(|a| a != "--aec"),
+        "native mode needs headphones or external AEC"
+    );
     let (echo, args) = match args {
         [flag, rest @ ..] if flag == "--aec" => (Some(RefCell::new(Echo::new())), rest),
         _ => (None, args),
     };
     ensure!(
         args.is_empty() || args.len() == 2,
-        "usage: clavisctl voice-live [--aec] [SOURCE SINK]"
+        "usage: clavisctl voice-live [--aec | --native [--auto-route]] [SOURCE SINK]"
     );
     ensure!(
         args.iter().all(|arg| valid(arg)),
@@ -199,21 +254,34 @@ pub(in super::super) async fn live(cfg: ClientConfig, args: &[String]) -> Result
         biased;
         _ = interrupt.recv() => return Ok(()),
         _ = terminate.recv() => return Ok(()),
-        prepared = prepare(cfg, args) => prepared?,
+        prepared = prepare(cfg, args,native,route) => prepared?,
     };
     let (mut sender, mut receiver) = socket.split();
-    let mut player = start(&sink, false)?;
-    let mut recorder = start(&source, true)?;
+    let mut player = start(&sink, false, native)?;
+    let mut recorder = start(&source, true, native)?;
     let mut input = recorder.stdout.take().unwrap();
+    let (position, mut reports) = mpsc::channel::<Value>(2);
     let upload = async {
-        let mut data = [0u8; 640]; // 20 ms of PCM16
+        let mut data = vec![0u8; if native { 960 } else { 640 }]; // 20 ms of PCM16
         loop {
-            let n = if let Some(filter) = &echo {
+            let n = if native {
+                input.read_exact(&mut data).await?;
+                if let Ok(report) = reports.try_recv() {
+                    timeout(
+                        Duration::from_secs(3),
+                        sender.send(Message::Text(report.to_string().into())),
+                    )
+                    .await??;
+                }
+                data.len()
+            } else if let Some(filter) = &echo {
                 input
                     .read_exact(&mut data)
                     .await
                     .context("pacat capture stopped in AEC mode")?;
-                filter.borrow_mut().capture(&mut data);
+                filter
+                    .borrow_mut()
+                    .capture(data.as_mut_slice().try_into().unwrap());
                 data.len()
             } else {
                 input.read(&mut data).await?
@@ -232,7 +300,7 @@ pub(in super::super) async fn live(cfg: ClientConfig, args: &[String]) -> Result
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
         result = upload => result,
-        result = play(&mut receiver, &sink, &mut player, echo.as_ref()) => result,
+        result = play(&mut receiver, &sink, &mut player, echo.as_ref(), native.then_some(position)) => result,
     };
     // Close the mic first, even if the daemon or speaker has stopped reading.
     let (capture, playback) = tokio::join!(stop(&mut recorder), stop(&mut player));
@@ -245,11 +313,15 @@ async fn play(
     sink: &str,
     player: &mut Child,
     echo: Option<&RefCell<Echo>>,
+    position: Option<mpsc::Sender<Value>>,
 ) -> Result<()> {
     let mut output = player.stdin.take().unwrap();
     let mut queue = VecDeque::<u8>::new();
     let mut accepting = false;
     let mut written = false;
+    let mut item = Value::Null;
+    let mut submitted = 0u64;
+    let mut last_report = 0u64;
     let mut play_until = Instant::now();
     loop {
         let front = queue.as_slices().0;
@@ -261,7 +333,7 @@ async fn play(
             n = async {
                 // Bound the AEC reference lead, even if the OS pipe can buffer
                 // seconds of PCM. This timer is cancellable on a barge-in.
-                if echo.is_some() {
+                if echo.is_some() || position.is_some() {
                     let wait = play_until.saturating_duration_since(Instant::now())
                         .saturating_sub(Duration::from_millis(60));
                     if !wait.is_zero() {
@@ -274,6 +346,15 @@ async fn play(
                 ensure!(n > 0, "pacat playback closed");
                 if let Some(filter) = echo {
                     filter.borrow_mut().playback(&front[..n]);
+                }
+                if let Some(tx)=&position {
+                    // A conservative estimate, not a device timestamp. Subtract
+                    // the write-ahead window plus pacat latency before reporting.
+                    submitted+=n as u64;
+                    let heard=(submitted/2).saturating_sub(2880);
+                    if heard>=last_report+1200 && tx.try_send(json!({"type":"native.played","item_id":item,"samples":heard})).is_ok(){last_report=heard;}
+                }
+                if echo.is_some() || position.is_some(){
                     play_until = play_until.max(Instant::now()) + Duration::from_secs_f64(n as f64 / 48000.0);
                 }
                 queue.drain(..n);
@@ -292,33 +373,41 @@ async fn play(
                                 && event["channels"] == 1,
                             "unexpected voice output format"
                         );
+                        item = event["item_id"].clone();
+                        submitted = 0;
+                        last_report = 0;
                         accepting = true;
                     }
-                    "playback.finished" => accepting = false,
-                    "speech.started" | "turn.cancelled" | "response.interrupted" | "stopped" => {
+                    "native.response_done" | "playback.finished" => accepting = false,
+                    "playback.stopped"
+                    | "speech.started"
+                    | "turn.cancelled"
+                    | "response.interrupted"
+                    | "stopped" => {
                         accepting = false;
                         queue.clear();
+                        play_until = Instant::now();
                         if let Some(filter) = echo {
                             filter.borrow_mut().reset();
-                            play_until = Instant::now();
                         }
                         if written {
                             // An empty queue cannot revoke bytes already handed to
                             // the OS or pacat. Disconnect that stream, without
                             // draining it, and use a new pipe for the next reply.
                             stop(player).await?;
-                            *player = start(sink, false)?;
+                            *player = start(sink, false, false)?;
                             output = player.stdin.take().unwrap();
                             written = false;
                         }
                     }
-                    "audio.stopped" => bail!("voice input stopped"),
+                    "native.stopped" | "audio.stopped" => bail!("voice input stopped"),
                     _ => (),
                 }
             }
             Message::Binary(bytes) if accepting => {
                 ensure!(
-                    bytes.len() <= 4096 && bytes.len() % 2 == 0,
+                    bytes.len() <= if position.is_some() { 128 * 1024 } else { 4096 }
+                        && bytes.len() % 2 == 0,
                     "invalid PCM16 frame"
                 );
                 ensure!(

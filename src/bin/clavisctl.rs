@@ -64,6 +64,7 @@ clavisctl cancel 任务ID
 clavisctl realtime
 clavisctl voice-devices
 clavisctl voice-live [--aec] [SOURCE SINK]
+clavisctl voice-live --native [--auto-route] [SOURCE SINK]
 clavisctl voice-stream  # stdin 16 kHz PCM16LE → stdout 24 kHz PCM16LE
 clavisctl app-server
 

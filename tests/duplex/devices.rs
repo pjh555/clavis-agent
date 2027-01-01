@@ -433,3 +433,55 @@ fn frame_rms(bytes: &[u8]) -> f32 {
         .sum::<f32>();
     (energy / 320.).sqrt()
 }
+
+#[tokio::test]
+#[ignore = "requires /usr/bin/pulseaudio, /usr/bin/pacat and /usr/bin/pactl"]
+async fn private_pulse_native_duplex_reports_playback_and_flushes_old_audio() {
+    timeout(Duration::from_secs(20),async{
+        let server=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let env=Local::new(server.local_addr().unwrap().port()).await;
+        let pulse=env.pulse().await;
+        let cli=env.live().args(["--native","--auto-route","test_in.monitor","test_out"]).spawn().unwrap();
+        let (stream,_)=server.accept().await.unwrap();
+        let mut peer=tokio_tungstenite::accept_async(stream).await.unwrap();
+        event(&mut peer,json!({"type":"session.ready","native_available":true})).await;
+        let raw=peer.next().await.unwrap().unwrap();
+        let start:Value=serde_json::from_str(raw.to_text().unwrap()).unwrap();
+        assert_eq!(start,json!({"type":"native.start","auto_route":true}));
+        assert!(env.streams("source-outputs").await.is_empty());
+        event(&mut peer,json!({"type":"native.started","format":"pcm16le","channels":1,"rate":24000,"routing":"rules"})).await;
+        let first=peer.next().await.unwrap().unwrap();
+        assert!(first.is_binary() && first.len()==960);
+        let (monitor,mut speaker)=env.monitor().await;
+        event(&mut peer,json!({"type":"playback.started","item_id":"old","format":"pcm16le","rate":24000,"channels":1})).await;
+        peer.send(Message::Binary((-4000i16).to_le_bytes().repeat(48000).into())).await.unwrap();
+        let mut injector=env.inject().await;
+        let mut heard=false;
+        let mut reported=false;
+        while !heard || !reported{
+            match peer.next().await.unwrap().unwrap(){
+                Message::Binary(bytes)=>{
+                    assert_eq!(bytes.len(),960);
+                    heard|=bytes.as_chunks::<2>().0.iter().any(|b|i16::from_le_bytes(*b)>2000);
+                }
+                Message::Text(raw)=>{
+                    let ack:Value=serde_json::from_str(&raw).unwrap();
+                    assert_eq!(ack["type"],"native.played");
+                    assert_eq!(ack["item_id"],"old");
+                    assert!(ack["samples"].as_u64().is_some_and(|x|x>0 && x<=48000));
+                    reported=true;
+                }
+                _=>panic!("unexpected client message")
+            }
+        }
+        assert!(injector.wait().await.unwrap().success());
+        while speaker.read_i16_le().await.unwrap()!=-4000 {}
+        event(&mut peer,json!({"type":"playback.stopped","flush":true})).await;
+        event(&mut peer,json!({"type":"playback.started","item_id":"new","format":"pcm16le","rate":24000,"channels":1})).await;
+        peer.send(Message::Binary(4000i16.to_le_bytes().repeat(12000).into())).await.unwrap();
+        timeout(Duration::from_secs(2),async{
+            while speaker.read_i16_le().await.unwrap()!=4000{}
+        }).await.expect("new speech blocked behind old audio");
+        finish(&env,pulse,cli,monitor).await;
+    }).await.unwrap();
+}

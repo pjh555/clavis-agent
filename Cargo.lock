@@ -174,11 +174,12 @@ dependencies = [
 
 [[package]]
 name = "clavis-agent"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "clavis-local",
  "clavis-model",
  "fs2",

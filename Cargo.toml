@@ -16,7 +16,7 @@ tracing = "0.1"
 
 [package]
 name = "clavis-agent"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license = "MIT"
 default-run = "clavis-agentd"
@@ -26,6 +26,7 @@ name = "clavis-agentd"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 libc = "0.2"
 syn = {version="2", features=["full","visit"]}
 proc-macro2 = {version="1", features=["span-locations"]}

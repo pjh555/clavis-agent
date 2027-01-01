@@ -1,4 +1,25 @@
-# Clavis Agent Harness 0.16.0 验证记录
+# Clavis Agent Harness 0.17.0 验证记录
+
+在 Linux x86-64 上使用 Cargo.lock 离线构建。工作区通过 501 项，两个评测示例另通过 8 项，合计 509 项通过，0 项失败。环境禁止 AF_UNIX 流套接字，单独过滤 unix_listener_auth。格式检查和工作区严格 Clippy 通过。
+
+| 0.17 新测试 | 数量 | 验证内容 |
+| --- | ---: | --- |
+| 路由判定 | 1 | 置信度范围、忙闲条件、额外参数和取消权限 |
+| 原生语音 WebSocket | 7 | 使用真实守护进程和本地语音协议对端，检查边听边说、简短附和、精确截断位置、晚到音频丢弃、双重开启路由、后台规划、修订和取消、慢分类器和错误恢复 |
+| Linux 音频客户端 | 1 | 使用独立 PulseAudio 服务、虚拟输入和输出、真实 pacat 和 clavisctl。确认握手后才录音，录音和播报同时进行，回执、清队列、停止后回收设备流均符合预期 |
+
+另用独立 WebSocket 对端做连续测试，31 轮双向 PCM 传输、30 次打断。每轮都在切换后注入前一回复的迟到音频，客户端没有接收到这些旧帧。另检查 11 种启动配置，覆盖未启用、正确配置、错误端点、缺失密钥、空工具白名单和本地语音保护冲突。这两组检查未计入 509 项。
+
+模型与语音对端使用可控测试数据。结果不能说明真实模型的语义判断准确率、真人语音响应延迟或远场抗噪能力。参见[语音协议和复现说明](Clavis-Harness-0.17.0.zh-CN.md)。
+
+```bash
+cargo fmt --all --check
+cargo test --workspace --locked --offline --no-fail-fast -- --include-ignored --skip unix_listener_auth --test-threads=3
+cargo test --locked --offline --example duplex_bench --example agent_eval
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+```
+
+## 0.16.0 历史验证记录
 
 2027 年 1 月 1 日，Linux x86-64。锁定依赖，工作区通过 492 项，两个示例通过 8 项，合计 500 项通过、0 项失败。当前环境创建 AF_UNIX 流式套接字返回 EPERM，单独过滤 unix_listener_auth。格式和全工作区严格 Clippy 检查通过。
 

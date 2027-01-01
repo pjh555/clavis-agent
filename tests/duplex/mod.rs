@@ -4,6 +4,7 @@ mod dates;
 mod devices;
 mod drafts;
 mod mandarin;
+mod native;
 mod offline;
 mod paraformer;
 mod progressive;

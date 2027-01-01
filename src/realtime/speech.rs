@@ -108,6 +108,9 @@ impl SpeechGate {
     pub(super) fn begin(&mut self, seq: u64) {
         self.wake_candidate = None;
         self.pending = Some((seq, Instant::now()));
+        self.age();
+    }
+    pub(super) fn age(&mut self) {
         // Age at voice onset. A slow local recognizer can finish much later.
         self.recent
             .retain(|(at, _)| at.elapsed() <= Duration::from_secs(10));

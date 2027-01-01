@@ -6,6 +6,7 @@ mod context;
 mod dates;
 mod delegate;
 mod mandarin;
+mod native;
 mod offline;
 mod paraformer;
 mod pcm;
@@ -13,6 +14,7 @@ mod preview;
 mod progressive;
 mod resident;
 mod speech;
+mod transport;
 mod turn;
 mod vosk;
 
@@ -41,6 +43,7 @@ use tokio::{
 use turn::{Output, TurnEvent};
 
 pub(crate) fn validate_config(cfg: &Value) -> Result<()> {
+    native::validate(cfg)?;
     if let Some(value) = cfg["voice"].get("transcriber") {
         ensure!(
             matches!(
@@ -301,6 +304,7 @@ impl Session {
             "streaming_asr_available":self.app.config["realtime"]["streaming_asr"]==true,
             "progressive_asr_available":self.app.config["realtime"]["progressive_asr"]==true,
             "speculative_reply_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["speculative_reply"]==true,
+            "native_available":self.app.config["voice"]["native"]["enabled"]==true,
             "capabilities":["steer","speech","pcm16le","context","task.delegate","playback.stop","speech.steer"]}))
             .await?;
         loop {
@@ -742,6 +746,7 @@ impl Session {
     async fn handle(&mut self, mut c: Value) -> Result<()> {
         let app = self.app.clone();
         match text(&c, "type") {
+            "native.start" => self.native(c).await?,
             "ping" => self.send(json!({"type":"pong"})).await?,
             "stop" => self.stop_all().await?,
             "playback.stop" => {

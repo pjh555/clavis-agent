@@ -39,6 +39,16 @@
   "voice": {
     "enabled": false,
     "auto_speak": false,
+    "native": {
+      "enabled": false,
+      "endpoint": "wss://api.openai.com/v1/realtime",
+      "model": "gpt-realtime",
+      "voice": "marin",
+      "transcription_model": "gpt-4o-mini-transcribe",
+      "api_key_env": "OPENAI_API_KEY",
+      "routing": "off",
+      "allowed_tools": ["list_files", "read_file", "search_skills", "load_skill"]
+    },
     "whisper_model": "",
     "source": "",
     "vad_threshold": 500,

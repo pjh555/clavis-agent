@@ -1,159 +1,32 @@
 //! Stream one VAD utterance over the Vosk WebSocket protocol. A partial
 //! response or an intermediate segment can never directly start a turn.
 use super::Worker;
-use crate::domain::text;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use reqwest::Url;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, net::IpAddr, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     sync::mpsc,
     time::{Duration, Instant, sleep_until, timeout},
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{self, RootCertStore, pki_types::ServerName},
-};
-use tokio_tungstenite::{
-    client_async_with_config,
-    tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
-    },
-};
+use tokio_tungstenite::tungstenite::Message;
 
 const BLOCK: usize = 8 * 640; // 160 ms at 16 kHz, mono PCM16.
 const MAX_TEXT: usize = 16_384;
 const WINDOW: usize = 4;
-const CONNECT: Duration = Duration::from_secs(5);
+
 const REPLY: Duration = Duration::from_secs(6);
 
-pub(super) struct Endpoint {
-    url: Url,
-    auth: Option<HeaderValue>,
-}
+pub(super) use super::transport::Endpoint;
 impl Endpoint {
-    pub(super) fn load(cfg: &Value) -> Result<Arc<Self>> {
-        ensure!(cfg["enabled"] == true, "voice disabled");
-        let spec = &cfg["vosk"];
-        let url = Url::parse(text(spec, "endpoint"))
-            .map_err(|_| anyhow!("configure voice.vosk.endpoint"))?;
-        let local = url
-            .host_str()
-            .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-            .is_some_and(|ip| ip.is_loopback());
-        ensure!(
-            url.host().is_some()
-                && (url.scheme() == "wss" || url.scheme() == "ws" && local)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Vosk requires WSS or loopback WS without credentials, query or fragment"
-        );
-        ensure!(spec.get("api_key").is_none(), "use api_key_env");
-        let auth = spec
-            .get("api_key_env")
-            .map(|v| -> Result<HeaderValue> {
-                let name = v.as_str().context("invalid speech api_key_env")?;
-                ensure!(
-                    !name.is_empty()
-                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                    "invalid speech api_key_env"
-                );
-                let key = std::env::var(name)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .context("missing speech API key")?;
-                let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| anyhow!("invalid speech API key"))?;
-                value.set_sensitive(true);
-                Ok(value)
-            })
-            .transpose()?;
-        Ok(Arc::new(Self { url, auth }))
-    }
-
     async fn run(
         &self,
-        rx: mpsc::Receiver<Block>,
-        tx: &mpsc::Sender<Event>,
-        early_wake: bool,
-    ) -> Result<String> {
-        let host = self
-            .url
-            .host_str()
-            .context("missing speech host")?
-            .trim_matches(['[', ']']);
-        let port = self
-            .url
-            .port_or_known_default()
-            .context("missing speech port")?;
-        let tcp = timeout(CONNECT, TcpStream::connect((host, port)))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .context("streaming ASR connection failed")?;
-        tcp.set_nodelay(true)?;
-        if self.url.scheme() == "wss" {
-            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            // Prefer the provider selected by the embedding application. The
-            // locked HTTP stack and our offline build both ship ring.
-            let provider = rustls::crypto::CryptoProvider::get_default()
-                .cloned()
-                .unwrap_or_else(|| {
-                    #[expect(
-                        deprecated,
-                        reason = "rustls 0.23.49 flags ring's lack of post-quantum support"
-                    )]
-                    let default = rustls::crypto::ring::default_provider();
-                    Arc::new(default)
-                });
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let name = ServerName::try_from(host.to_owned())
-                .map_err(|_| anyhow!("invalid speech hostname"))?;
-            let tls = timeout(
-                CONNECT,
-                TlsConnector::from(Arc::new(config)).connect(name, tcp),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .context("streaming ASR TLS handshake failed")?;
-            self.exchange(tls, rx, tx, early_wake).await
-        } else {
-            self.exchange(tcp, rx, tx, early_wake).await
-        }
-    }
-
-    async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        io: S,
         mut rx: mpsc::Receiver<Block>,
         tx: &mpsc::Sender<Event>,
         early_wake: bool,
     ) -> Result<String> {
-        let mut req = self
-            .url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| anyhow!("invalid speech endpoint"))?;
-        if let Some(key) = &self.auth {
-            req.headers_mut().insert("authorization", key.clone());
-        }
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(65536))
-            .max_message_size(Some(65536));
-        let (mut ws, _) = timeout(CONNECT, client_async_with_config(req, io, Some(config)))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .context("streaming ASR handshake failed")?;
+        let mut ws = self.connect(65536).await?;
         let hello = json!({"config":{"sample_rate":16000,"words":false,"max_alternatives":0}});
         ws.send(Message::Text(hello.to_string().into()))
             .await

@@ -263,7 +263,7 @@ async fn predict(app: &App, utterance: u64, words: String, mode: Mode) -> Result
     }
 }
 
-async fn infer(app: &App, messages: Vec<Value>, limit: usize) -> Result<String> {
+pub(super) async fn infer(app: &App, messages: Vec<Value>, limit: usize) -> Result<String> {
     let (tx, mut rx) = mpsc::channel::<String>(8);
     let infer = app.complete(ModelRequest {
         messages,

@@ -19,6 +19,9 @@ pub(super) struct Delegate {
 }
 
 impl Delegate {
+    pub(super) fn active_id(&self) -> Option<&str> {
+        self.worker.active().then_some(&self.task)
+    }
     pub(super) fn check_target(&self, task: &Value) -> Result<()> {
         ensure!(
             self.worker.active() && task.as_str() == Some(self.task.as_str()),
