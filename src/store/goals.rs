@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Durable {
     pub(crate) workspace: (u64, u64),
+    #[serde(default)]
+    pub(crate) auto_resume_slices: bool,
     pub(crate) yield_after_steps: Option<usize>,
     pub(crate) limits: Limits,
 }
@@ -21,7 +23,7 @@ impl Durable {
             .unwrap_or(false);
         if !enabled {
             ensure!(
-                req.get("yield_after_steps").is_none(),
+                req.get("yield_after_steps").is_none() && req.get("auto_resume_slices").is_none(),
                 "yield_after_steps requires durable"
             );
             return Ok(None);
@@ -35,7 +37,18 @@ impl Durable {
                     .context("invalid yield_after_steps")
             })
             .transpose()?;
+        let auto_resume_slices = req
+            .get("auto_resume_slices")
+            .map(|v| v.as_bool().context("invalid auto_resume_slices"))
+            .transpose()?
+            .unwrap_or(false);
+        ensure!(
+            !auto_resume_slices
+                || (slice.is_some() && rt.config["recovery"]["auto_resume"] == true),
+            "automatic slices require yield_after_steps and host recovery"
+        );
         Ok(Some(Self {
+            auto_resume_slices,
             workspace: rt.local.workspace_id()?,
             yield_after_steps: slice.map(|n| n as usize),
             limits,
@@ -177,11 +190,12 @@ impl Store {
 
     // The public jobs list also includes interrupted work and deliberate
     // pauses. They must not displace daemon restart candidates from the list.
-    pub(crate) fn restart_candidates(&self) -> Result<Vec<Value>> {
-        self.query("SELECT json_object('task_id',t.id,'session_id',t.sid)
+    pub(crate) fn restart_candidates(&self, after: i64) -> Result<Vec<Value>> {
+        self.query("SELECT json_object('task_id',t.id,'session_id',t.sid,'generation',g.generation,'cursor',g.rowid)
             FROM goal_runs g JOIN tasks t ON t.id=g.task
-            WHERE t.status='paused' AND t.checkpoint IS NOT NULL AND g.phase IN ('restart','shutdown')
-            ORDER BY g.saved_at,g.rowid LIMIT 100",[])
+            WHERE g.rowid>? AND t.status='paused' AND t.checkpoint IS NOT NULL AND t.approval IS NULL
+            AND (g.phase IN ('restart','shutdown') OR (g.phase='slice' AND json_extract(t.checkpoint,'$[1].durable.auto_resume_slices')=1))
+            ORDER BY g.rowid LIMIT 16",[after])
     }
 
     pub(crate) fn goals(&self, id: &str, active: bool) -> Result<Vec<Value>> {

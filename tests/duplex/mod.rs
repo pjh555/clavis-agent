@@ -840,3 +840,67 @@ async fn spoken_steer_pins_the_delegate_and_rejects_stale_or_wider_scope() {
     send(&mut ws, json!({"type":"speech.start","steer_task_id":task})).await;
     expect(&mut ws, "error").await;
 }
+
+#[tokio::test]
+async fn parallel_delegates_promote_fifo_and_cancel_queued() {
+    let mut f = Fixture::start().await;
+    let path = f.dir.path().join("test.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["realtime"]["max_delegates"] = json!(2);
+    cfg["realtime"]["delegate_queue"] = json!(2);
+    fs::write(path, cfg.to_string()).unwrap();
+    f.restart().await;
+    let mut ws = live(&f).await;
+    let mut ids = Vec::new();
+    for kind in [
+        "task.delegated",
+        "task.delegated",
+        "task.queued",
+        "task.queued",
+    ] {
+        send(
+            &mut ws,
+            json!({"type":"task.delegate","text":"slow","planning":false}),
+        )
+        .await;
+        ids.push(through(&mut ws, kind).await.last().unwrap()["task_id"].clone());
+    }
+    send(&mut ws, json!({"type":"task.list"})).await;
+    let list = through(&mut ws, "task.list").await.pop().unwrap();
+    assert_eq!(list["tasks"][2]["status"], "queued");
+    send(&mut ws, json!({"type":"task.stop","task_id":ids[3]})).await;
+    assert_eq!(
+        through(&mut ws, "task.stopped").await.last().unwrap()["cancelled"],
+        true
+    );
+    let mut finished = Vec::new();
+    for _ in 0..3 {
+        finished.push(through(&mut ws, "task.done").await.last().unwrap()["task_id"].clone());
+    }
+    assert_eq!(finished[2], ids[2]);
+    assert!(finished.contains(&ids[0]) && finished.contains(&ids[1]));
+}
+
+#[tokio::test]
+async fn pipe_waits_for_queued_delegates_after_eof() {
+    let mut f = Fixture::start().await;
+    let path = f.dir.path().join("test.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["realtime"]["delegate_queue"] = json!(1);
+    fs::write(path, cfg.to_string()).unwrap();
+    f.restart().await;
+    let events = piped_realtime(
+        &f,
+        &[
+            json!({"type":"task.delegate","text":"slow","planning":false}),
+            json!({"type":"task.delegate","text":"hello","planning":false}),
+        ],
+    )
+    .await;
+    assert!(events.iter().any(|v| v["type"] == "task.queued"));
+    assert_eq!(
+        events.iter().filter(|v| v["type"] == "task.done").count(),
+        2,
+        "{events:?}"
+    );
+}

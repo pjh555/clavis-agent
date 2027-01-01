@@ -23,6 +23,7 @@
     "catalog": true
   },
   "realtime": {
+    "max_delegates": 1, "delegate_queue": 0,
     "enabled": true,
     "port": 8766,
     "preview": false,
@@ -40,6 +41,7 @@
     "enabled": false,
     "auto_speak": false,
     "native": {
+      "protocol": "openai", "feedback": "off",
       "enabled": false,
       "endpoint": "wss://api.openai.com/v1/realtime",
       "model": "gpt-realtime",

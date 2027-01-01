@@ -392,7 +392,7 @@ fn terminal() -> mpsc::Receiver<io::Result<String>> {
 struct RealtimeJobs {
     pending: usize,
     foreground: bool,
-    delegated: bool,
+    delegated: std::collections::HashSet<String>,
 }
 
 impl RealtimeJobs {
@@ -408,9 +408,11 @@ impl RealtimeJobs {
                 self.pending = self.pending.saturating_sub(1);
                 self.foreground = true;
             }
-            Some("task.delegated") => {
+            Some("task.delegated" | "task.queued") => {
                 self.pending = self.pending.saturating_sub(1);
-                self.delegated = true;
+                if let Some(id) = event["task_id"].as_str() {
+                    self.delegated.insert(id.to_owned());
+                }
             }
             Some("turn.cancelled") if !self.foreground => {
                 // A replacement can arrive before the worker sends turn.started.
@@ -418,10 +420,14 @@ impl RealtimeJobs {
             }
             Some("error") => self.pending = self.pending.saturating_sub(1),
             Some("turn.done" | "turn.cancelled") => self.foreground = false,
-            Some("task.done" | "task.stopped") => self.delegated = false,
+            Some("task.done" | "task.stopped") => {
+                if let Some(id) = event["task_id"].as_str() {
+                    self.delegated.remove(id);
+                }
+            }
             Some("stopped") => {
                 self.foreground = false;
-                self.delegated = false;
+                self.delegated.clear();
             }
             _ => (),
         }
@@ -468,7 +474,7 @@ async fn realtime(cfg: ClientConfig) -> Result<()> {
         tokio::select! {
             _=tokio::signal::ctrl_c()=>break,
             _=sleep_until(eof.unwrap_or_else(Instant::now)+grace),
-                if eof.is_some() && !jobs.foreground && !jobs.delegated=>{
+                if eof.is_some() && !jobs.foreground && jobs.delegated.is_empty()=>{
                     ensure!(jobs.pending==0,"timed out waiting for realtime submission");
                     break;
                 },

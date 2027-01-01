@@ -12,6 +12,7 @@ pub enum Submission<'a> {
         session: &'a str,
         task: &'a str,
         workspace: (u64, u64),
+        expected: Option<u64>,
     },
     Approve {
         task: &'a str,
@@ -63,9 +64,10 @@ impl ThreadManager {
                 session,
                 task,
                 workspace,
+                expected,
             } => {
                 ensure!(!map.contains_key(session), "session busy");
-                (db.resume_goal(session, task, workspace)?, false)
+                (db.resume_goal(session, task, workspace, expected)?, false)
             }
             Submission::Start(w) => (*w, false),
             Submission::Approve { task, ticket } => {

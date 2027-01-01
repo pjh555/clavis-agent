@@ -54,6 +54,8 @@ async fn only_planned_goals_accept_valid_slicing_options() -> Result<()> {
         json!({"message":"hello","planning":true,"durable":"true"}),
         json!({"message":"hello","planning":true,"durable":true,"yield_after_steps":0}),
         json!({"message":"hello","planning":true,"durable":true,"yield_after_steps":25}),
+        json!({"message":"hello","planning":true,"durable":true,"yield_after_steps":1,"auto_resume_slices":true}),
+        json!({"message":"hello","planning":true,"durable":true,"yield_after_steps":1,"auto_resume_slices":"yes"}),
     ] {
         assert!(app.submit(request.clone()).is_err(), "{request}");
     }

@@ -213,8 +213,12 @@ impl Store {
         session: &str,
         task: &str,
         workspace: (u64, u64),
+        expected: Option<u64>,
     ) -> Result<Work> {
         self.write(|tx|{
+            if let Some(generation)=expected {
+                ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM goal_runs WHERE task=? AND generation=? AND phase IN ('slice','restart','shutdown'))",params![task,generation],|r|r.get::<_,bool>(0))?,"stale recovery candidate");
+            }
             let (agent,saved):(String,String)=tx.query_row("SELECT agent,checkpoint FROM tasks WHERE id=? AND sid=? AND status='paused' AND approval IS NULL",[task,session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("paused goal not found")?;
             let (bound,mut w):((u64,u64),Work)=serde_json::from_str(&saved)?;
             ensure!(bound==workspace,"workspace changed, cannot resume");

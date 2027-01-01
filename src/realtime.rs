@@ -44,6 +44,14 @@ use turn::{Output, TurnEvent};
 
 pub(crate) fn validate_config(cfg: &Value) -> Result<()> {
     native::validate(cfg)?;
+    for (key, min, max) in [("max_delegates", 1, 8), ("delegate_queue", 0, 32)] {
+        ensure!(
+            cfg["realtime"]
+                .get(key)
+                .is_none_or(|v| v.as_u64().is_some_and(|n| (min..=max).contains(&n))),
+            "invalid realtime.{key}"
+        );
+    }
     if let Some(value) = cfg["voice"].get("transcriber") {
         ensure!(
             matches!(
@@ -305,7 +313,7 @@ impl Session {
             "progressive_asr_available":self.app.config["realtime"]["progressive_asr"]==true,
             "speculative_reply_available":self.wake.is_none() && !self.dates.enabled() && self.app.config["realtime"]["speculative_reply"]==true,
             "native_available":self.app.config["voice"]["native"]["enabled"]==true,
-            "capabilities":["steer","speech","pcm16le","context","task.delegate","playback.stop","speech.steer"]}))
+            "capabilities":["steer","speech","pcm16le","context","task.list","task.delegate","playback.stop","speech.steer"]}))
             .await?;
         loop {
             let outcome = tokio::select! {
@@ -777,7 +785,7 @@ impl Session {
                 self.topics.clear();
                 self.send(json!({"type":"context.cleared"})).await?;
             }
-            "task.delegate" | "task.status" | "task.stop" | "task.steer" => {
+            "task.list" | "task.delegate" | "task.status" | "task.stop" | "task.steer" => {
                 let context = self.topics.pick(&c)?;
                 let result = self.delegate.command(app, &c, context).await?;
                 self.send(result).await?;

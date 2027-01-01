@@ -323,6 +323,7 @@ impl Runtime {
             session,
             task,
             workspace: self.local.workspace_id()?,
+            expected: None,
         })?;
         self.drive(turn, events).await
     }
@@ -370,7 +371,7 @@ pub(crate) async fn continue_goal(app: App, session: &str, task: &str) -> Result
         crate::domain::valid_key(session) && crate::domain::valid_key(task),
         "session and task required"
     );
-    background(app, Background::Resume(session.into(), task.into())).await
+    background(app, Background::Resume(session.into(), task.into(), None)).await
 }
 pub(crate) async fn approve_background(app: App, task: &str, ticket: &str) -> Result<Value> {
     ensure!(
@@ -382,7 +383,7 @@ pub(crate) async fn approve_background(app: App, task: &str, ticket: &str) -> Re
 
 enum Background {
     New(Value),
-    Resume(String, String),
+    Resume(String, String, Option<u64>),
     Approve(String, String),
 }
 async fn background(app: App, op: Background) -> Result<Value> {
@@ -394,13 +395,16 @@ async fn background(app: App, op: Background) -> Result<Value> {
                 ticket: &ticket,
             }),
             Background::New(request) => app.request_turn(&request),
-            Background::Resume(sid, id) => app.local.workspace_id().and_then(|workspace| {
-                app.submit(Submission::Resume {
-                    session: &sid,
-                    task: &id,
-                    workspace,
+            Background::Resume(sid, id, expected) => {
+                app.local.workspace_id().and_then(|workspace| {
+                    app.submit(Submission::Resume {
+                        session: &sid,
+                        task: &id,
+                        workspace,
+                        expected,
+                    })
                 })
-            }),
+            }
         };
         let turn = match admission {
             Ok(turn) => turn,
@@ -427,18 +431,46 @@ impl Runtime {
         if self.config["recovery"]["auto_resume"] != true {
             return Ok(0);
         }
+        let mut cursor = 0;
+        let admitted = self.resume_batch(&mut cursor).await?;
+        let weak = Arc::downgrade(self);
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _=shutdown.cancelled()=>break,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}
+                }
+                let Some(app) = weak.upgrade() else { break };
+                if let Err(e) = app.resume_batch(&mut cursor).await {
+                    eprintln!("goal recovery scan failed: {e}");
+                }
+            }
+        });
+        Ok(admitted)
+    }
+    async fn resume_batch(self: &Arc<Self>, cursor: &mut i64) -> Result<usize> {
+        let goals = self.db.restart_candidates(*cursor)?;
         let mut admitted = 0;
-        for goal in self.db.restart_candidates()? {
-            if continue_goal(
+        for goal in &goals {
+            *cursor = goal["cursor"].as_i64().context("missing cursor")?;
+            let generation = goal["generation"].as_u64().context("missing generation")?;
+            if background(
                 self.clone(),
-                text(&goal, "session_id"),
-                text(&goal, "task_id"),
+                Background::Resume(
+                    text(goal, "session_id").into(),
+                    text(goal, "task_id").into(),
+                    Some(generation),
+                ),
             )
             .await
             .is_ok()
             {
                 admitted += 1;
             }
+        }
+        if goals.len() < 16 {
+            *cursor = 0
         }
         Ok(admitted)
     }

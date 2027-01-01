@@ -1,5 +1,6 @@
 //! Speech-to-speech WebSocket session. The provider receives PCM directly.
 //! Its transcript is a control signal, never a replacement prompt for audio.
+mod amphion;
 mod route;
 use super::{Session, Worker, transport};
 use crate::domain::{id, text};
@@ -27,10 +28,6 @@ fn endpoint(cfg: &Value) -> Result<Arc<transport::Endpoint>> {
     );
     let model = text(spec, "model");
     ensure!(
-        label(model) && label(text(spec, "voice")) && label(text(spec, "transcription_model")),
-        "invalid native voice configuration"
-    );
-    ensure!(
         matches!(
             spec.get("routing").and_then(Value::as_str),
             Some("off" | "rules" | "model")
@@ -46,6 +43,29 @@ fn endpoint(cfg: &Value) -> Result<Arc<transport::Endpoint>> {
             "invalid native tool scope"
         );
     }
+    ensure!(
+        label(text(spec, "voice")),
+        "invalid native voice configuration"
+    );
+    if spec["protocol"] == "amphion_live" {
+        ensure!(
+            text(spec, "endpoint").starts_with("ws://"),
+            "local AmphionLive requires loopback WS"
+        );
+        ensure!(
+            spec.get("feedback")
+                .is_none_or(|v| matches!(v.as_str(), Some("off" | "status" | "summary"))),
+            "invalid native feedback"
+        );
+        return transport::Endpoint::from_spec(spec, None);
+    }
+    ensure!(
+        spec.get("protocol").is_none_or(|v| v == "openai")
+            && spec.get("feedback").is_none_or(|v| v == "off")
+            && label(model)
+            && label(text(spec, "transcription_model")),
+        "invalid native voice configuration"
+    );
     transport::Endpoint::from_spec(spec, Some(model))
 }
 pub(super) fn validate(cfg: &Value) -> Result<()> {
@@ -167,7 +187,7 @@ impl Session {
                 && self.pcm.is_none()
                 && !self.recognizer.active()
                 && !self.speech.current(self.utterance)
-                && self.delegate.active_id().is_none(),
+                && !self.delegate.busy(),
             "finish current input or task before native.start"
         );
         ensure!(
@@ -187,6 +207,12 @@ impl Session {
         } else {
             "off"
         };
+        if spec["protocol"] == "amphion_live" {
+            let result = amphion::run(self, routing.to_owned()).await;
+            self.send(json!({"type":"native.stopped","flush":true}))
+                .await?;
+            return result;
+        }
         let ws = timeout(Duration::from_secs(12), connect(&self.app.config))
             .await
             .context("native connection timeout")??;
@@ -261,7 +287,7 @@ impl Native {
                         }
                     }
                     "playback.stop" => self.cut(s, "client").await?,
-                    "task.stop" | "task.status" | "task.steer" => {
+                    "task.list" | "task.stop" | "task.status" | "task.steer" => {
                         match s.delegate.command(s.app.clone(), &c, None).await {
                             Ok(event) => s.send(event).await?,
                             Err(_) => {
@@ -324,7 +350,17 @@ impl Native {
             }
             _ => {
                 let command = match route {
-                    Route::Delegate if input.task.is_none() => {
+                    Route::Delegate
+                        if input.task.is_none()
+                            || s.app.config["realtime"]["max_delegates"]
+                                .as_u64()
+                                .unwrap_or(1)
+                                > 1
+                            || s.app.config["realtime"]["delegate_queue"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                > 0 =>
+                    {
                         json!({"type":"task.delegate","text":input.words,"planning":true,"force_model":true,"allowed_tools":self.tools})
                     }
                     Route::Steer => {

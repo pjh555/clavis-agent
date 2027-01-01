@@ -302,3 +302,125 @@ async fn explicit_background_cancel_is_pinned_and_does_not_close_audio() {
     next(&mut peer, "conversation.item.delete").await;
     next(&mut peer, "input_audio_buffer.append").await;
 }
+
+async fn local_peer(auto: bool) -> (Fixture, Socket, Peer) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut f = Fixture::start().await;
+    let path = f.dir.path().join("test.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["voice"] = json!({"enabled":true,"native":{"enabled":true,"protocol":"amphion_live","voice":"serena","routing":"model","feedback":"status","allowed_tools":["list_files"],"endpoint":format!("ws://{}",listener.local_addr().unwrap())}});
+    fs::write(path, cfg.to_string()).unwrap();
+    f.restart().await;
+    let mut ws = live(&f).await;
+    send(&mut ws, json!({"type":"native.start","auto_route":auto})).await;
+    let (tcp, _) = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let config = next(&mut peer, "session.start").await;
+    assert_eq!(config["mode"], if auto { "delegation" } else { "qa" });
+    up(&mut peer,json!({"type":"session.ready","mode":config["mode"],"user_asr":true,"result_speech":true,"input_sample_rate":16000,"output_sample_rate":48000,"frame_ms":80})).await;
+    expect(&mut ws, "native.started").await;
+    (f, ws, peer)
+}
+#[tokio::test]
+async fn amphion_audio_and_yield_drop_late_samples() {
+    let (_f, mut ws, mut peer) = local_peer(false).await;
+    up(&mut peer, json!({"type":"reply.started","frame":1})).await;
+    expect(&mut ws, "playback.started").await;
+    for n in [2, 958, 2880] {
+        ws.send(Message::Binary(vec![3; n].into())).await.unwrap();
+    }
+    let msg = timeout(Duration::from_secs(4), peer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(msg,Message::Binary(b) if b.as_ref()==[3;2560]));
+    for n in [2, 1918] {
+        peer.send(Message::Binary(vec![6; n].into())).await.unwrap();
+    }
+    pcm(&mut ws, 6).await;
+    up(&mut peer, json!({"type":"yield","frame":3})).await;
+    assert_eq!(expect(&mut ws, "playback.stopped").await["flush"], true);
+    peer.send(Message::Binary(vec![9; 1920].into()))
+        .await
+        .unwrap();
+    up(
+        &mut peer,
+        json!({"type":"user.text","final":true,"text":"后台执行列出文件"}),
+    )
+    .await;
+    expect(&mut ws, "native.transcript").await;
+    send(&mut ws, json!({"type":"native.stop"})).await;
+    next(&mut peer, "session.end").await;
+    expect(&mut ws, "native.stopped").await;
+}
+#[tokio::test]
+async fn amphion_matches_final_only_and_notifies_after_reply() {
+    let (_f, mut ws, mut peer) = local_peer(true).await;
+    let words = "后台执行列出文件";
+    up(&mut peer, json!({"type":"reply.started","frame":1})).await;
+    expect(&mut ws, "playback.started").await;
+    up(
+        &mut peer,
+        json!({"type":"user.text","final":true,"text":words}),
+    )
+    .await;
+    expect(&mut ws, "native.transcript").await;
+    up(
+        &mut peer,
+        json!({"type":"tool_call","name":"delegate","frame":2,"arguments":{"text":"invented"}}),
+    )
+    .await;
+    expect(&mut ws, "native.route_rejected").await;
+    for frame in [3, 4] {
+        up(
+            &mut peer,
+            json!({"type":"tool_call","name":"delegate","frame":frame,"arguments":{"text":words}}),
+        )
+        .await;
+    }
+    let events = through(&mut ws, "task.done").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|v| v["type"] == "task.delegated")
+            .count(),
+        1
+    );
+    assert!(
+        timeout(Duration::from_millis(200), peer.next())
+            .await
+            .is_err()
+    );
+    up(
+        &mut peer,
+        json!({"type":"reply.done","reason":"eos","text":"收到"}),
+    )
+    .await;
+    let notice = next(&mut peer, "input.text").await;
+    assert_eq!(notice["role"], "tool");
+    assert!(notice["text"].as_str().unwrap().starts_with("result done "));
+    assert!(notice["spoken"].as_str().unwrap().contains("已完成"));
+    assert_eq!(
+        notice["agent_event"]["call_id"],
+        events.last().unwrap()["task_id"]
+    );
+    assert!(
+        notice["text"].as_str().unwrap().contains("已完成"),
+        "{notice}"
+    );
+    assert!(!notice.to_string().contains(words));
+    assert_eq!(
+        through(&mut ws, "native.feedback").await.last().unwrap()["task_id"],
+        events.last().unwrap()["task_id"]
+    );
+    up(&mut peer, json!({"type":"reply.started","frame":5})).await;
+    expect(&mut ws, "playback.started").await;
+    peer.send(Message::Binary(vec![2; 1920].into()))
+        .await
+        .unwrap();
+    pcm(&mut ws, 2).await;
+}

@@ -180,3 +180,16 @@ async fn explicit_slice_and_ticket_stay_parked_across_restarts() {
     f.send(&format!("{path}/interrupt"), arg).await;
     assert_eq!(f.get(GOALS).await["goals"], json!([]));
 }
+
+#[tokio::test]
+async fn opted_in_slice_resumes_until_approval() {
+    let (f, _) = prepare(true).await;
+    let ack=f.send(TASKS,json!({"durable":true,"session_id":"auto","message":"slice","yield_after_steps":1,"auto_resume_slices":true})).await;
+    let path = uri(&ack);
+    until(&f, &path, |v| v["task"]["status"] == "waiting_approval").await;
+    assert_eq!(
+        f.get(&path).await["operations"].as_array().unwrap().len(),
+        1
+    );
+    assert!(!f.dir.path().join("state/files/once.txt").exists());
+}
