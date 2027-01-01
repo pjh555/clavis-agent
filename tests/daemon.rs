@@ -700,6 +700,7 @@ async fn bad_late_step_prevents_earlier_mutation() {
 
 mod app_server;
 mod duplex;
+mod missions;
 mod recovery;
 mod teams;
 

@@ -56,6 +56,10 @@ clavisctl resume 会话ID 任务ID
 clavisctl steer 会话ID 任务ID 新目标
 clavisctl trace 会话ID 任务ID
 clavisctl task 任务ID
+clavisctl mission-plan|mission 目标JSON
+clavisctl missions
+clavisctl mission-status|mission-pause|mission-resume|mission-cancel ID
+clavisctl mission-revise ID 修订JSON
 clavisctl schedule 目标JSON
 clavisctl queue
 clavisctl call 工具名 [JSON对象]
@@ -151,6 +155,32 @@ fn http_command(args: &[String], session: Option<&str>) -> Result<(String, Optio
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (route, mut body) = match args.as_slice() {
         ["jobs"] => return Ok(("/v1/harness/goals".into(), None)),
+        ["missions"] => return Ok(("/v1/harness/missions".into(), None)),
+        [op @ ("mission" | "mission-plan"), raw] => {
+            return Ok((
+                format!(
+                    "/v1/harness/missions{}",
+                    if *op == "mission" { "" } else { "/plan" }
+                ),
+                Some(serde_json::from_str(raw)?),
+            ));
+        }
+        ["mission-status", m] => return Ok((format!("/v1/harness/missions/{}", id(m)?), None)),
+        [
+            op @ ("mission-pause" | "mission-resume" | "mission-cancel"),
+            m,
+        ] => {
+            return Ok((
+                format!("/v1/harness/missions/{}/{}", id(m)?, &op[8..]),
+                Some(json!({})),
+            ));
+        }
+        ["mission-revise", m, raw] => {
+            return Ok((
+                format!("/v1/harness/missions/{}/revise", id(m)?),
+                Some(serde_json::from_str(raw)?),
+            ));
+        }
         ["queue"] => return Ok(("/v1/harness/schedule".into(), None)),
         ["schedule", raw] => {
             let b: Value = serde_json::from_str(raw)?;

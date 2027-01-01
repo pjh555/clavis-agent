@@ -54,7 +54,7 @@ pub(crate) fn capacity(cfg: &Value) -> Result<usize> {
     Ok(n as usize)
 }
 impl Runtime {
-    pub(crate) fn schedule(&self, request: &Value) -> Result<Value> {
+    pub(crate) fn prepare_scheduled(&self, request: &Value) -> Result<(Work, Job)> {
         ensure!(
             capacity(&self.config)? > 0 && !self.shutdown.is_cancelled(),
             "scheduler disabled"
@@ -105,6 +105,10 @@ impl Runtime {
             w.durable.as_mut().unwrap().fast_prompt = Some(w.prompt.clone());
         }
         w.messages.splice(1..1, history);
+        Ok((w, job))
+    }
+    pub(crate) fn schedule(&self, request: &Value) -> Result<Value> {
+        let (w, job) = self.prepare_scheduled(request)?;
         self.db.begin_with(&w, Some(&job))?;
         Ok(
             json!({"ok":true,"task_id":w.task,"session_id":w.session,"status":"queued","route":if job.reason=="exact_read"{"fast"}else{"slow"},"reason":job.reason}),
@@ -138,6 +142,7 @@ impl Store {
     // Called under ThreadManager's admission mutex, including manual resume
     // and ticket redemption. Neither may exceed the scheduler's active cap.
     pub(crate) fn check_slot(&self, task: &str, limit: usize) -> Result<()> {
+        ensure!(!self.db().query_row("SELECT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions m ON m.id=ms.mission WHERE ms.task=? AND m.paused=1)",[task],|r|r.get::<_,bool>(0))?,"mission paused");
         let full:bool=self.db().query_row("SELECT EXISTS(SELECT 1 FROM scheduled WHERE task=?1) AND (SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status='running')>=?2",params![task,limit],|r|r.get(0))?;
         ensure!(!full, "scheduler capacity exhausted");
         Ok(())
@@ -154,6 +159,7 @@ impl Store {
             rows(tx,"SELECT json_object('task_id',t.id,'session_id',t.sid,'generation',g.generation)
               FROM scheduled s JOIN tasks t ON t.id=s.task JOIN goal_runs g ON g.task=t.id
               WHERE t.status='paused' AND t.checkpoint IS NOT NULL AND t.approval IS NULL AND s.due<=unixepoch()
+              AND NOT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions m ON m.id=ms.mission WHERE ms.task=s.task AND m.paused=1)
               AND (g.phase IN ('queued','restart','shutdown') OR (g.phase='slice' AND json_extract(t.checkpoint,'$[1].durable.auto_resume_slices')=1))
               AND NOT EXISTS(SELECT 1 FROM json_each(s.deps) d LEFT JOIN tasks p ON p.id=d.value WHERE p.status IS NOT 'succeeded')
               ORDER BY s.priority+(unixepoch()-max(s.due,s.last_run))/30 DESC,s.last_run,s.rowid LIMIT ?",[limit.saturating_sub(running)])

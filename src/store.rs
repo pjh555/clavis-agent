@@ -12,6 +12,7 @@ use tokio::sync::watch;
 pub(crate) mod goals;
 mod history;
 mod memory;
+mod missions;
 pub(crate) mod schedule;
 pub(crate) mod teams;
 mod threads;
@@ -42,13 +43,13 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 15, "unsupported database version {version}");
+        ensure!(version <= 16, "unsupported database version {version}");
         db.execute_batch(concat!(
             include_str!("schema.sql"),
             "\n",
             include_str!("store/memory/jobs.sql"),
             include_str!("store/memory/vectors.sql"),
-            "\nPRAGMA user_version=15; COMMIT;"
+            "\nPRAGMA user_version=16; COMMIT;"
         ))?;
         let store = Self {
             conn: Mutex::new(db),
@@ -128,29 +129,32 @@ impl Store {
         self.begin_with(w, None)
     }
     fn begin_with(&self, w: &Work, job: Option<&schedule::Job>) -> Result<()> {
-        self.write(|tx| {
-            expire_approvals(tx)?;
-            ensure!(
+        self.write(|tx| Self::insert_in(tx, w, job))
+    }
+    fn insert_in(tx: &Transaction<'_>, w: &Work, job: Option<&schedule::Job>) -> Result<()> {
+        expire_approvals(tx)?;
+        ensure!(
                 !tx.prepare_cached(
                     "SELECT 1 FROM tasks WHERE sid=? AND status IN ('running','waiting_approval','paused')",
                 )?
                 .exists([&w.session])?,
                 "session busy"
             );
-            tx.execute(
-                "INSERT INTO tasks(id,sid,agent,prompt,status) VALUES(?,?,?,?,'running')",
-                params![
-                    w.task,
-                    w.session,
-                    w.scope.agent,
-                    if w.use_model { w.prompt.as_str() } else { "" }
-                ],
-            )?;
-            memory::track(tx,w)?;
-            goals::begin(tx,w)?;
-            if let Some(job)=job{job.insert(tx,w)?;}
-            Ok(())
-        })
+        tx.execute(
+            "INSERT INTO tasks(id,sid,agent,prompt,status) VALUES(?,?,?,?,'running')",
+            params![
+                w.task,
+                w.session,
+                w.scope.agent,
+                if w.use_model { w.prompt.as_str() } else { "" }
+            ],
+        )?;
+        memory::track(tx, w)?;
+        goals::begin(tx, w)?;
+        if let Some(job) = job {
+            job.insert(tx, w)?;
+        }
+        Ok(())
     }
     #[cfg(test)]
     fn finish(&self, id: &str, status: &str, reply: &str) -> Result<()> {
@@ -181,6 +185,17 @@ impl Store {
                 [status, reply, &w.task],
             )?;
             ensure!(count == 1, "inactive task");
+            if status == "succeeded"
+                && let Some(flow) = &w.workflow
+                && tx
+                    .prepare_cached("SELECT 1 FROM mission_steps WHERE task=?")?
+                    .exists([&w.task])?
+            {
+                tx.execute(
+                    "UPDATE mission_steps SET artifacts=? WHERE task=?",
+                    params![flow.audit.artifacts()?, w.task],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO task_summary(task,rounds,attempts,error_code) VALUES(?,?,?,?)",
                 params![w.task, w.rounds, w.executed, code],
@@ -236,6 +251,7 @@ impl Store {
                 ensure!(durable.workspace==workspace,"durable workspace changed");
                 let flow=w.workflow.as_mut().context("expected planning goal")?;
                 flow.recheck_on_resume();
+                missions::handoff(tx,&mut w)?;
                 goals::begin_resume(tx,&w)?;
             }
             Ok(w)

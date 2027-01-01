@@ -177,6 +177,25 @@ impl Harness {
     pub async fn plan_team(&self, request: Value) -> Result<Value> {
         crate::surfaces::teams::plan_team(&self.0, &request).await
     }
+    pub async fn plan_mission(&self, input: Value) -> Result<Value> {
+        self.0.mission(&input, true).await
+    }
+    pub async fn submit_mission(&self, input: Value) -> Result<Value> {
+        self.0.mission(&input, false).await
+    }
+    pub fn mission_status(&self, id: &str) -> Result<Value> {
+        self.0.db.mission_status(id)
+    }
+    pub fn control_mission(&self, id: &str, op: &str, input: Value) -> Result<Value> {
+        self.0.control_mission(id, op, &input)
+    }
+    /// Embedded hosts call periodically. Advances all eligible scheduled work.
+    pub async fn tick_scheduler(&self) -> Result<usize> {
+        let limit = crate::store::schedule::capacity(&self.0.config)?;
+        ensure!(limit > 0, "scheduler disabled");
+        let jobs = self.0.db.ready_jobs(limit)?;
+        self.0.admit_jobs(&jobs).await
+    }
     /// Decompose the goal and launch only a fully validated, durable graph.
     pub async fn auto_team(&self, request: Value) -> Result<Value> {
         crate::surfaces::teams::auto_team(&self.0, &request).await
@@ -250,7 +269,7 @@ impl Harness {
         self.0.resume_paused(session, task, events).await
     }
     pub fn pending(&self) -> Result<Vec<Value>> {
-        self.0.db.pending()
+        self.0.threads.pending(&self.0.db, None)
     }
     pub async fn decide(
         &self,
@@ -462,8 +481,11 @@ impl Runtime {
         if slots > 0 {
             goals.extend(self.db.ready_jobs(slots)?);
         }
+        self.admit_jobs(&goals).await
+    }
+    async fn admit_jobs(self: &Arc<Self>, goals: &[Value]) -> Result<usize> {
         let mut admitted = 0;
-        for goal in &goals {
+        for goal in goals {
             let generation = goal["generation"].as_u64().context("missing generation")?;
             if background(
                 self.clone(),

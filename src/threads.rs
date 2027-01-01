@@ -146,6 +146,35 @@ impl ThreadManager {
         h.remaining -= bytes;
         Ok(())
     }
+    // A turn persists its ticket before it releases the session. Publishing
+    // during that gap lets an immediate approval race the previous turn.
+    pub(crate) fn pending(
+        &self,
+        db: &Store,
+        session: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let active = self.active.lock().unwrap();
+        let mut tickets = match session {
+            Some(sid) => db.pending_for(sid)?,
+            None => db.pending()?,
+        };
+        tickets.retain(|row| !active.contains_key(crate::domain::text(row, "session_id")));
+        Ok(tickets)
+    }
+    pub(crate) fn control_mission(
+        &self,
+        db: &Store,
+        mission: &str,
+        op: &str,
+        input: &serde_json::Value,
+    ) -> Result<()> {
+        let map = self.active.lock().unwrap();
+        let cancelled = db.change_mission(mission, op, input)?;
+        for h in map.values().filter(|h| cancelled.contains(&h.task)) {
+            h.stop.cancel();
+        }
+        Ok(())
+    }
     pub fn interrupt(&self, db: &Store, sid: Option<&str>, task: &str) -> Result<Interrupt> {
         let map = self.active.lock().unwrap();
         if let Some((thread, h)) = map.iter().find(|(_, h)| h.task == task) {

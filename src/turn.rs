@@ -135,7 +135,13 @@ impl Runtime {
                     w.executed + w.actions.len() <= limits.max_steps,
                     "tool budget exceeded"
                 );
-                if let Some(terminal) = self.batch(w, approved, feed, limits).await? {
+                let mut batch_limits = limits;
+                if let Some(slice) = w.durable.as_ref().and_then(|d| d.yield_after_steps) {
+                    batch_limits.parallel_reads = limits
+                        .parallel_reads
+                        .min(slice.saturating_sub(w.executed - start_steps).max(1));
+                }
+                if let Some(terminal) = self.batch(w, approved, feed, batch_limits).await? {
                     return Ok(terminal);
                 }
                 approved = false;

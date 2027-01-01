@@ -185,3 +185,22 @@ WHEN NEW.status NOT IN ('paused','running','waiting_approval') AND
 BEGIN
     INSERT OR IGNORE INTO speech_inbox(task,outcome) VALUES(NEW.id,NEW.status);
 END;
+
+CREATE TABLE IF NOT EXISTS missions(
+    id TEXT PRIMARY KEY, goal TEXT NOT NULL,
+    paused INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+    max_steps INTEGER NOT NULL, max_rounds INTEGER NOT NULL,
+    created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS mission_steps(
+    mission TEXT NOT NULL REFERENCES missions(id),
+    ordinal INTEGER NOT NULL, task TEXT UNIQUE NOT NULL REFERENCES scheduled(task),
+    artifacts TEXT NOT NULL DEFAULT '[]',
+    title TEXT NOT NULL, objective TEXT NOT NULL, acceptance TEXT NOT NULL,
+    PRIMARY KEY(mission,ordinal)
+);
+CREATE TABLE IF NOT EXISTS mission_directives(
+    mission TEXT NOT NULL REFERENCES missions(id),
+    revision INTEGER NOT NULL, instruction TEXT NOT NULL,
+    PRIMARY KEY(mission,revision)
+);

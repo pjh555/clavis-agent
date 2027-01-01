@@ -233,7 +233,7 @@ impl Connection<'_> {
                 if fresh {
                     frames.push(json!({"method":"thread/started","params":{"thread":thread}}));
                 } else {
-                    for p in self.rt.db.pending_for(&sid)? {
+                    for p in self.rt.threads.pending(&self.rt.db, Some(&sid))? {
                         frames.push(approval(
                             &sid,
                             text(&p, "task_id"),

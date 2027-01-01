@@ -290,12 +290,17 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
         ("GET", "/v1/aif/metrics") => Ok(
             json!({"ok":true,"tasks":db.query("SELECT json_object('status',status,'count',count(*)) FROM tasks GROUP BY status",[])?,"operations":db.query("SELECT json_object('state',state,'count',count(*)) FROM ops GROUP BY state",[])?}),
         ),
-        ("GET", "/v1/aif/approvals") => Ok(json!({"ok":true,"approvals":db.pending()?})),
+        ("GET", "/v1/aif/approvals") => {
+            Ok(json!({"ok":true,"approvals":rt.threads.pending(db,None)?}))
+        }
         ("POST", "/v1/harness/teams/plan") => crate::surfaces::teams::plan_team(rt, b).await,
         ("POST", "/v1/harness/teams/auto") => crate::surfaces::teams::auto_team(rt, b).await,
         ("GET", "/v1/harness/teams") => crate::surfaces::teams::list_teams(rt),
         ("GET", "/v1/harness/goals") => Ok(json!({"ok":true,"goals":rt.db.goals("",true)?})),
         ("POST", "/v1/harness/teams") => crate::surfaces::teams::submit_team(rt, b).await,
+        ("GET", "/v1/harness/missions") => db.missions(),
+        ("POST", "/v1/harness/missions/plan") => rt.mission(b, true).await,
+        ("POST", "/v1/harness/missions") => rt.mission(b, false).await,
         ("GET", "/v1/harness/schedule") => Ok(json!({"ok":true,"jobs":db.scheduled()?})),
         ("POST", "/v1/harness/schedule") => rt.schedule(b),
         ("POST", "/v1/harness/tasks") if b.get("schedule").is_some() => rt.schedule(b),
@@ -345,6 +350,8 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
                         action @ ("start" | "status" | "list" | "accept" | "reject" | "cancel"),
                     ],
                 ) => crate::memory::consolidate(rt, action, b).await,
+                ("GET", ["v1", "harness", "missions", id]) => db.mission_status(id),
+                ("POST", ["v1", "harness", "missions", id, op]) => rt.control_mission(id, op, b),
                 ("GET", ["v1", "harness", "teams", id]) => {
                     crate::surfaces::teams::team_status(rt, id)
                 }
