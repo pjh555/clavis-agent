@@ -162,14 +162,22 @@ fn diagnostic(r: &Value) -> String {
     };
     // Rust test panic headers include a per-run thread ID. Do not let this
     // incidental value invalidate a resumed prompt.
-    let mut text: String = context.chars().take(1600).collect();
-    if let Some(end) = text.find(") panicked at ")
-        && let Some(start) = text[..end].rfind(" (")
-        && text[start + 2..end].parse::<u64>().is_ok()
-    {
-        text.replace_range(start..=end, "");
-    }
-    text
+    context
+        .split_inclusive('\n')
+        .flat_map(|line| {
+            let mut parts = (line, "");
+            if line.starts_with("thread '")
+                && let Some((head, _)) = line.split_once(") panicked at ")
+                && let Some((name, id)) = head.rsplit_once(" (")
+                && name.ends_with('\'')
+                && id.parse::<u64>().is_ok()
+            {
+                parts = (name, &line[head.len() + 1..]);
+            }
+            parts.0.chars().chain(parts.1.chars())
+        })
+        .take(1600)
+        .collect()
 }
 
 fn valid_test(code: &str) -> Result<()> {
@@ -430,6 +438,20 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_diagnostic_ignores_only_thread_ids_before_truncating() {
+        let report = |id: &str| {
+            diagnostic(&json!({"stdout":format!(
+                "failures:\nthread 'a' ({id}) panicked at a.rs:1\nthread 'b' ({id}) panicked at b.rs:2\nvalue (12) panicked at x\n{}",
+                "字".repeat(1700)
+            )}))
+        };
+        let first = report("9");
+        assert_eq!(first, report("12345"));
+        assert_eq!(first.chars().count(), 1600);
+        assert!(first.contains("value (12) panicked at x"));
+    }
+
     #[test]
     fn bounded_evidence_preserves_unicode_and_tail() {
         let mut task = "a".repeat(6000);

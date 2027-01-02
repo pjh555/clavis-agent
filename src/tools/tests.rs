@@ -593,3 +593,52 @@ async fn mcp_prompt_approval_is_per_action_and_not_a_conversation_role() -> Resu
     assert_eq!(std::fs::read_to_string(&marker)?, "started\nfetched\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn cancel_before_admission_never_grants_or_dispatches() -> Result<()> {
+    let (dir, rt) = fixture();
+    let a = Action::parse(&json!({"name":"write_file","args":{"path":"ok","content":"hi"}}))?;
+    rt.set_permission(&json!({"tool":a.name,"mode":"ask_first_time"}))?;
+    let w = Work {
+        session: id(),
+        task: id(),
+        approval_revision: Some(rt.tools.lookup(&a.name)?.revision(&rt)?),
+        ..Default::default()
+    };
+    rt.db.begin(&w)?;
+    let (tx, mut rx) = mpsc::channel(1);
+    let feed = Some(tx);
+    let busy = rt
+        .tools
+        .resources
+        .acquire(rt.tools.lookup("read_file")?)
+        .await;
+    for full in [true, false] {
+        if full {
+            feed.as_ref()
+                .unwrap()
+                .try_send(crate::protocol::Progress::Superseded)?;
+        }
+        let mut job = pin!(rt.dispatch_tool(&w, &a, true, &feed));
+        assert!(poll!(&mut job).is_pending());
+        let report = rt.task_report(&w.task)?;
+        let item = &report["active_tools"][0];
+        assert_eq!(item["name"], "write_file");
+        let op = item["item_id"].as_str().unwrap();
+        assert!(!rt.threads.cancel_tool("wrong", &w.task, op));
+        assert!(rt.threads.cancel_tool(&w.session, &w.task, op));
+        assert!(
+            matches!(poll!(&mut job), std::task::Poll::Ready(Err(e)) if e.to_string()=="tool cancelled")
+        );
+        assert_eq!(rt.task_report(&w.task)?["active_tools"], json!([]));
+        if full {
+            rx.try_recv()?;
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    drop(busy);
+    assert!(rt.db.ops(&w.task)?.is_empty());
+    assert_eq!(rt.tools.route(&rt, &w, &a)?.1, Review::AskFirst);
+    assert!(!dir.path().join("files/ok").exists());
+    Ok(())
+}

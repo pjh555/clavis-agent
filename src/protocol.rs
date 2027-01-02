@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 pub type Feed = Option<mpsc::Sender<Progress>>;
 
-#[derive(Serialize, Debug)]
+#[derive(Clone, Serialize, Debug)]
 pub struct ToolItem {
     pub task_id: String,
     pub item_id: String,

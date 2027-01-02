@@ -393,10 +393,9 @@ impl Store {
     pub fn ops(&self, task: &str) -> Result<Vec<Value>> {
         self.query("SELECT json_object('id',id,'task_id',task,'tool',tool,'state',state,'ts',ts) FROM ops WHERE ?1='' OR task=?1 ORDER BY rowid DESC LIMIT ?2",params![task,MAX_GOAL_STEPS])
     }
-    pub fn dispatch(&self, task: &str, tool: &str) -> Result<String> {
-        let op = id();
-        ensure!(self.exec("INSERT INTO ops(id,task,tool,state) SELECT ?,id,?,'dispatching' FROM tasks WHERE id=? AND status='running'",[&op,tool,task])?==1,"inactive task");
-        Ok(op)
+    pub fn dispatch(&self, task: &str, tool: &str, op: &str) -> Result<()> {
+        ensure!(self.exec("INSERT INTO ops(id,task,tool,state) SELECT ?,id,?,'dispatching' FROM tasks WHERE id=? AND status='running'",[op,tool,task])?==1,"inactive task");
+        Ok(())
     }
     pub fn record(&self, op: &str, state: &str) -> Result<()> {
         ensure!(

@@ -1,6 +1,6 @@
 //! Admission is synchronous and short. A turn owns its slot until its future
 //! drops. Control messages never have to queue behind a model or a device.
-use crate::{domain::Work, store::Store};
+use crate::{domain::Work, protocol::ToolItem, store::Store};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::mpsc;
@@ -52,7 +52,7 @@ pub struct Turn<'a> {
 
 struct RunningTool {
     session: String,
-    task: String,
+    item: ToolItem,
     stop: CancellationToken,
 }
 pub(crate) struct ToolGuard<'a> {
@@ -67,28 +67,37 @@ impl Drop for ToolGuard<'_> {
 }
 
 impl ThreadManager {
-    pub(crate) fn register_tool<'a>(&'a self, w: &Work, op: &'a str) -> ToolGuard<'a> {
+    pub(crate) fn register_tool<'a>(&'a self, w: &Work, item: &'a ToolItem) -> ToolGuard<'a> {
         let stop = CancellationToken::new();
         self.tools.lock().unwrap().insert(
-            op.into(),
+            item.item_id.clone(),
             RunningTool {
                 session: w.session.clone(),
-                task: w.task.clone(),
+                item: item.clone(),
                 stop: stop.clone(),
             },
         );
         ToolGuard {
             owner: self,
-            op,
+            op: &item.item_id,
             stop,
         }
+    }
+    pub(crate) fn active_tools(&self, task: &str) -> Vec<ToolItem> {
+        self.tools
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|tool| tool.item.task_id == task && !tool.stop.is_cancelled())
+            .map(|tool| tool.item.clone())
+            .collect()
     }
     pub fn cancel_tool(&self, session: &str, task: &str, op: &str) -> bool {
         let tools = self.tools.lock().unwrap();
         let Some(tool) = tools.get(op) else {
             return false;
         };
-        if tool.session != session || tool.task != task || tool.stop.is_cancelled() {
+        if tool.session != session || tool.item.task_id != task || tool.stop.is_cancelled() {
             return false;
         }
         tool.stop.cancel();

@@ -42,12 +42,23 @@ impl Runtime {
         if !approved && initial != Review::Allow {
             return Ok(None);
         }
-        let start = match feed {
-            Some(tx) => Some(tx.reserve().await.context("client disconnected")?),
-            None => None,
+        // Expose a cancellable ID before either wait. Only admitted calls
+        // belong in the operation journal and the start/result stream.
+        let op = crate::domain::id();
+        let item = ToolItem::new(&w.task, &op, a);
+        let running = self.threads.register_tool(w, &item);
+        let (start, resources) = tokio::select! {
+            biased;
+            _ = running.stop.cancelled() => bail!("tool cancelled"),
+            ready = async {
+                let start = match feed {
+                    Some(tx) => Some(tx.reserve().await.context("client disconnected")?),
+                    None => None,
+                };
+                Ok::<_, anyhow::Error>((start, self.tools.resources.acquire(tool).await))
+            } => ready?,
         };
-        let resources = self.tools.resources.acquire(tool).await;
-        let (op, skills) = {
+        let skills = {
             let _lock = self.tools.policy_guard();
             ensure!(
                 !feed.as_ref().is_some_and(|tx| tx.is_closed()),
@@ -63,18 +74,17 @@ impl Runtime {
             } else if review != Review::Allow {
                 return Ok(None);
             }
-            let op = self.db.dispatch(&w.task, &a.name)?;
+            ensure!(!running.stop.is_cancelled(), "tool cancelled");
+            self.db.dispatch(&w.task, &a.name, &op)?;
             if approved && initial == Review::AskFirst && review == Review::AskFirst {
                 tool.remember_approval(self)?;
             }
             // Pin the exact package generation authorized at admission. A
             // concurrent refresh may publish before the file read begins.
-            let skills = (tool.spec.permission == "skills").then(|| self.skills.snapshot());
-            (op, skills)
+            (tool.spec.permission == "skills").then(|| self.skills.snapshot())
         };
-        let running = self.threads.register_tool(w, &op);
         if let Some(permit) = start {
-            permit.send(Progress::ToolStarted(ToolItem::new(&w.task, &op, a)));
+            permit.send(Progress::ToolStarted(item.clone()));
         }
         let outcome = tokio::select! {
             biased;
@@ -133,11 +143,7 @@ impl Runtime {
             self.db.record(&op, state)?;
         }
         drop(resources);
-        emit(
-            feed,
-            Progress::ToolFinished(ToolItem::new(&w.task, &op, a), state),
-        )
-        .await?;
+        emit(feed, Progress::ToolFinished(item, state)).await?;
         let value = result?;
         ensure!(
             matches!(state, "succeeded" | "unverified"),

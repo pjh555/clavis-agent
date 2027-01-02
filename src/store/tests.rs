@@ -11,12 +11,12 @@ fn restart_keeps_unknown_operation_terminal() {
     {
         let db = Store::open(&path).unwrap();
         db.begin(&w).unwrap();
-        db.dispatch(&w.task, "write_file").unwrap();
+        db.dispatch(&w.task, "write_file", &id()).unwrap();
     }
     let db = Store::open(&path).unwrap();
     assert_eq!(db.tasks("", &w.task).unwrap()[0]["status"], "interrupted");
     assert_eq!(db.ops(&w.task).unwrap()[0]["state"], "unknown");
-    assert!(db.dispatch(&w.task, "write_file").is_err());
+    assert!(db.dispatch(&w.task, "write_file", &id()).is_err());
     assert_eq!(statuses(&db), ["running", "interrupted"]);
 }
 
@@ -48,7 +48,8 @@ fn committed_state_and_event_are_atomic() -> Result<()> {
     let db = Store::open(Path::new(":memory:"))?;
     let w = work("atomic");
     db.begin(&w)?;
-    let op = db.dispatch(&w.task, "write_file")?;
+    let op = id();
+    db.dispatch(&w.task, "write_file", &op)?;
     let watch = db.changes.subscribe();
     db.db().execute_batch(
         "CREATE TEMP TRIGGER fail_event BEFORE INSERT ON events
@@ -98,7 +99,8 @@ fn pending_turn_blocks_admission_and_keeps_private_data_out_of_history() -> Resu
     assert_eq!(db.pending_session(&w.task, &ticket)?, sid);
     db.resolve(&w.task, &ticket, true)?;
     assert!(db.resolve(&w.task, &ticket, true).is_err());
-    let op = db.dispatch(&w.task, "write_file")?;
+    let op = id();
+    db.dispatch(&w.task, "write_file", &op)?;
     db.record(&op, "succeeded")?;
     db.finish(&w.task, "succeeded", "answer")?;
     let thread = db.thread(&sid)?;
@@ -298,7 +300,7 @@ fn timeline_is_scoped_ordered_and_survives_event_eviction_and_relaunch() -> Resu
     db.begin(&w)?;
     let ticket = db.suspend(&w)?;
     db.resolve(&w.task, &ticket, true)?;
-    db.dispatch(&w.task, "write_file")?;
+    db.dispatch(&w.task, "write_file", &id())?;
     for n in 0..1025 {
         db.publish("progress", &json!({"n":n}))?;
     }

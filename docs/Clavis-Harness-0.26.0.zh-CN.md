@@ -20,13 +20,17 @@ clavis-repo --session "$HOME/repair-01" --worktree provider.json job.json
 
 ## 工具控制
 
-收到 `tool.start` 后，使用事件中的 task_id 和 item_id 调用 `Harness::cancel_tool(session, task, item)`，或向 `/v1/harness/tasks/{task}/tools/{item}/cancel` 发送 POST 请求，正文为 `{"session_id":"..."}`。返回值表示是否接受取消请求。最终结果以工具事件和操作记录为准。写操作中断记作 `unknown`，需核查副作用。阻塞 I/O 可继续持有资源直至退出。
+通过 `Harness::task(task)` 或 `GET /v1/harness/tasks/{task}` 的 `active_tools` 可查看已经进入调度、正在等待事件通道或资源锁、以及正在执行的调用。列表只含本进程仍接受取消的调用，没有工具参数。尚未进入并发窗口的步骤不在列表中。列表和持久化的 operations 分别读取，可能在查询期间发生变化。
+
+使用列表或 `tool.start` 事件中的 task_id 和 item_id 调用 `Harness::cancel_tool(session, task, item)`，或向 `/v1/harness/tasks/{task}/tools/{item}/cancel` 发送 POST 请求，正文为 `{"session_id":"..."}`。返回值表示是否接受取消请求。如果在准入前取消，不产生工具开始事件、操作记录或可复用授权。取消与执行可能同时发生，已准入的调用以工具事件和操作记录为准。写操作中断记作 `unknown`，需核查副作用。阻塞 I/O 可继续持有资源直至退出。
 
 独立读操作按 parallel_reads 限流，有空位即补充，结果按提案顺序合并。依赖、写入和审批仍构成屏障。可追加指令的自主计划和持久任务保持原有批次边界。单个取消不会向其他并发调用广播。失败后当前计划仍可能结束或重新规划。
 
 ## 与 Codex 的对照
 
-对照 openai/codex 的 cfbdbdc 版本。rollout/src/recorder.rs 持久记录线程事件，Clavis 工程日志只记录推理决策。core/src/tools/parallel.rs 将取消贯穿工具准入和执行，Clavis 目前仅能按已开始的操作 ID 取消。worktree/src/lib.rs 的工作树管理与本项目的一次性检出仍有差距。独立工程进程尚未接入守护进程的全局调度。
+对照 openai/codex 的 cfbdbdc 版本。rollout/src/recorder.rs 持久记录线程事件，Clavis 工程日志只记录推理决策。core/src/tools/parallel.rs 将取消贯穿工具准入和执行，Clavis 现在也能取消等待中的调用，但尚无针对不同工具选择中断或等待收尾的机制。worktree/src/lib.rs 的工作树管理与本项目的一次性检出仍有差距。独立工程进程尚未接入守护进程的全局调度。
+
+当前保留 ThreadManager 管理取消、工具调度器复核权限、Store 记录已准入操作的分工。等待中的请求只存于内存，避免重启后把未执行的写入误判为结果未知。工程会话仍然从新检出重跑验收。为保持提示稳定，先移除各个 Rust panic 标题中的线程号，再截取前 1600 个字符。其他诊断差异仍可能使回放停止。
 
 ## Tokio 整字宽边界实验
 

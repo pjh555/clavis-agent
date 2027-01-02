@@ -85,7 +85,8 @@ fn stale_checkpoints_cannot_be_reused_after_an_amendment_or_dispatch() -> Result
             db.invalidate_steer(&w.task)?;
             db.append_input(&w.task, "stop writing")?;
         } else {
-            let op = db.dispatch(&w.task, "write_file")?;
+            let op = id();
+            db.dispatch(&w.task, "write_file", &op)?;
             db.record(&op, "succeeded")?;
         }
         assert!(db.yield_goal(&w, "manual").is_err());
