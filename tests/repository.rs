@@ -360,15 +360,22 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
     )
     .unwrap();
     fs::write(root.join("src/lib.rs"), "pub fn answer()->u32{41}\n").unwrap();
+    fs::write(root.join("src/other.rs"), "pub fn other(){}\n").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "initial"]);
     let head = git(root, &["rev-parse", "HEAD"]);
-    let job = json!({"root":root,"commit":head,"goal":"fix answer","discover_rust":true,
+    let mut job = json!({"root":root,"commit":head,"goal":"fix answer","discover_rust":true,
         "editable":["src/lib.rs"],"sandbox":"isolated_cargo","worktree":{"repairs":1,
         "targets":{"src/lib.rs":{"anchor":"41","replace":true,"instruction":"return 42"}}}});
-    fs::write(root.join("job.json"), job.to_string()).unwrap();
-    let status = git(root, &["status", "--porcelain"]);
-    for final_value in ["40", "42"] {
+
+    for final_value in ["40", "42", "pub fn answer()->u32{42}"] {
+        let automatic = final_value.starts_with("pub");
+        if automatic {
+            job["editable"] = json!(["src/other.rs", "src/lib.rs"]);
+            job["worktree"] = json!({"repairs":1,"select_functions":true});
+        }
+        fs::write(root.join("job.json"), job.to_string()).unwrap();
+        let status = git(root, &["status", "--porcelain"]);
         let mut child = Command::new(env!("CARGO_BIN_EXE_clavis-repo"))
             .args(["--worktree", "-"])
             .arg(root.join("job.json"))
@@ -377,8 +384,20 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        if automatic {
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "{}",
+                json!({"role":"assistant","content":"[0]"})
+            )
+            .unwrap();
+        }
         for code in [
-            "#[test] fn clavis_acceptance(){assert!(demo::answer()>0);}",
+            if automatic {
+                "#[test] fn clavis_acceptance(){assert_eq!(demo::missing(),42);}"
+            } else {
+                "#[test] fn clavis_acceptance(){assert!(demo::answer()>0);}"
+            },
             "#[test] fn clavis_acceptance(){assert_eq!(demo::answer(),42);}",
             "43",
             final_value,
@@ -392,16 +411,25 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("test_rejected"));
-        let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-        assert_eq!(
-            out.status.success(),
-            final_value == "42",
+        assert!(
+            stdout.contains("test_rejected"),
             "{stdout} {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        if final_value == "42" {
+        if automatic {
+            assert!(stdout.contains("must compile and fail at runtime"));
+        }
+        let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            out.status.success(),
+            final_value != "40",
+            "{stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if final_value != "40" {
             assert_eq!(last["repairs"], 1);
+            assert_eq!(last["changed"], json!(["src/lib.rs"]));
+            assert!(!last["patch"].as_str().unwrap().contains("other.rs"));
             assert!(
                 last["patch"]
                     .as_str()

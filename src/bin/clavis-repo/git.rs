@@ -441,14 +441,25 @@ impl Repo {
         job: &Job,
         files: &Path,
         base: &Path,
-        test: Option<&str>,
+        worktree: Option<(&str, &[&str])>,
     ) -> Result<String> {
+        let allowed: Vec<_> = job.editable.iter().map(String::as_str).collect();
+        let (test, required) = match worktree {
+            Some((path, selected)) => {
+                ensure!(
+                    !selected.is_empty() && selected.iter().all(|p| allowed.contains(p)),
+                    "invalid edit scope"
+                );
+                (Some(path), selected)
+            }
+            None => (None, allowed.as_slice()),
+        };
         let a = base.join("a");
         let b = base.join("b");
         for (path, blob) in &self.blobs {
             let after = fs::read(files.join(path))?;
             ensure!(
-                job.editable.contains(path) == (after != blob.bytes),
+                required.contains(&path.as_str()) == (after != blob.bytes),
                 "unexpected or missing change at {path}"
             );
             if after != blob.bytes {
@@ -488,7 +499,7 @@ impl Repo {
         // Apply to the disposable before-image, then compare every byte.
         git(&a, &["apply", "--check", "-p1", "../candidate.patch"])?;
         git(&a, &["apply", "-p1", "../candidate.patch"])?;
-        for path in job.editable.iter().map(String::as_str).chain(test) {
+        for path in required.iter().copied().chain(test) {
             ensure!(
                 fs::read(a.join(path))? == fs::read(b.join(path))?,
                 "patch round trip failed"
