@@ -1,6 +1,10 @@
-# Clavis Agent Harness 0.23.0
+# Clavis Agent Harness 0.24.0
 
 一个可嵌入的 Rust Agent 运行时，面向工具调用、目标规划和实时语音协作。宿主可直接链接 `clavis_agent`，也可以启动本地守护进程，通过 HTTP、SSE、App Server 或全双工 WebSocket 调用同一套执行逻辑。运行时不依赖窗口、屏幕、键鼠或 UI 树。
+
+## 0.24 分层任务与工程验收
+
+手工任务图最多 256 个节点，其中最多 8 个编辑节点。按阶段规划时，上一阶段的结果会参与下一阶段的任务分解。团队可以检索已确认的长期经验。clavis-repo 新增 Git worktree 模式，在隔离的 Cargo 环境中验证原测试、生成验收测试、修复并导出补丁。详见[架构、命令与 7B 实测](docs/Clavis-Harness-0.24.0.zh-CN.md)。
 
 ## 0.23 长任务验收与局部重算
 

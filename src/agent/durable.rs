@@ -294,7 +294,10 @@ pub(super) fn launch(
 }
 
 pub(crate) async fn submit_team(rt: &App, body: &Value) -> Result<Value> {
-    let graph = compile(rt, body)?;
+    let mut graph = compile(rt, body)?;
+    if let Some(q) = body.get("lesson_query") {
+        experience::recall(rt, &mut graph, q).await?;
+    }
     launch(rt, id(), graph, None)
 }
 pub(crate) async fn resume_team(rt: &App, team: &str) -> Result<Value> {
@@ -319,11 +322,21 @@ pub(crate) fn team_status(rt: &App, team: &str) -> Result<Value> {
     let snapshot = rt.db.team_snapshot(team)?;
     let graph: Graph = serde_json::from_value(snapshot.request)?;
     let mut value = report(&graph.jobs, graph.selected, snapshot.results);
+    if graph.recall_rounds > 0 {
+        value["usage"]["recall_rounds"] = json!(graph.recall_rounds);
+        value["usage"]["model_rounds"] = json!(
+            value["usage"]["model_rounds"].as_u64().unwrap_or_default()
+                + u64::from(graph.recall_rounds)
+        );
+    }
     if let Some(plan) = &graph.decomposition {
         let rounds = value["usage"]["model_rounds"].as_u64().unwrap_or_default();
         value["usage"]["model_rounds"] = json!(rounds + u64::from(plan.attempts));
         value["usage"]["planning_rounds"] = json!(plan.attempts);
         value["decomposition"] = json!(plan);
+    }
+    if let Some(phases) = graph.phases {
+        phases.project(&mut value);
     }
     value["status"] = json!(snapshot.status);
     if let Some(wake) = snapshot.wake {

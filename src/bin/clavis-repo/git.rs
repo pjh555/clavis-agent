@@ -20,6 +20,7 @@ const WRAPPER: &str = "clavis_entry.rs";
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub root: PathBuf,
+    pub worktree: Option<super::worktree::Plan>,
     pub goal: String,
     #[serde(default)]
     pub inputs: Vec<String>,
@@ -435,7 +436,13 @@ impl Repo {
         Ok((snapshot, entry))
     }
 
-    pub fn export(&self, job: &Job, files: &Path, base: &Path) -> Result<String> {
+    pub fn export(
+        &self,
+        job: &Job,
+        files: &Path,
+        base: &Path,
+        test: Option<&str>,
+    ) -> Result<String> {
         let a = base.join("a");
         let b = base.join("b");
         for (path, blob) in &self.blobs {
@@ -448,6 +455,13 @@ impl Repo {
                 write(&a, path, &blob.bytes, blob.mode)?;
                 write(&b, path, &after, blob.mode)?;
             }
+        }
+        if let Some(path) = test {
+            ensure!(
+                !self.blobs.contains_key(path) && !job.root.join(path).try_exists()?,
+                "test path collision"
+            );
+            write(&b, path, &fs::read(files.join(path))?, 0o100644)?;
         }
         let out = command(base)
             .args([
@@ -474,7 +488,7 @@ impl Repo {
         // Apply to the disposable before-image, then compare every byte.
         git(&a, &["apply", "--check", "-p1", "../candidate.patch"])?;
         git(&a, &["apply", "-p1", "../candidate.patch"])?;
-        for path in &job.editable {
+        for path in job.editable.iter().map(String::as_str).chain(test) {
             ensure!(
                 fs::read(a.join(path))? == fs::read(b.join(path))?,
                 "patch round trip failed"
@@ -491,4 +505,57 @@ fn write(root: &Path, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
     fs::write(&full, bytes)?;
     fs::set_permissions(&full, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+/// Private linked checkout. Materialize only pinned regular blobs, never run
+/// checkout filters, hooks, or reset the source worktree.
+pub struct Checkout<'a> {
+    source: &'a Path,
+    path: &'a str,
+    attached: bool,
+}
+
+impl<'a> Checkout<'a> {
+    pub fn create(job: &'a Job, repo: &Repo, root: &'a Path) -> Result<Self> {
+        let path = root.to_str().context("non UTF-8 checkout")?;
+        ensure!(
+            job.cargo() && !root.starts_with(&job.root) && root.read_dir()?.next().is_none(),
+            "expected empty private Cargo checkout"
+        );
+        git(
+            &job.root,
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--detach",
+                path,
+                &repo.head,
+            ],
+        )?;
+        let checkout = Self {
+            source: &job.root,
+            path,
+            attached: true,
+        };
+        git(root, &["read-tree", &repo.head])?;
+        ensure!(revision(root)? == repo.head, "unexpected checkout revision");
+        Ok(checkout)
+    }
+
+    pub fn remove(&mut self) -> Result<()> {
+        if self.attached {
+            git(self.source, &["worktree", "remove", "--force", self.path])?;
+            self.attached = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        if self.remove().is_err() {
+            eprintln!("failed to unregister private checkout {}", self.path);
+        }
+    }
 }

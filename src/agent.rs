@@ -1,7 +1,7 @@
 //! Shared DAG validation and scheduling for foreground and durable teams. The only edges between sessions carry bounded
 //! text, never a tool call, a system message, a transcript or an approval.
 use crate::{
-    domain::{Scope, id, plan, text, valid_key},
+    domain::{Scope, id, text, valid_key},
     runtime::App,
 };
 use anyhow::{Context, Result, ensure};
@@ -164,17 +164,20 @@ fn prepare(rt: &App, agent: &Value, parent: &Scope, goal: &str) -> Result<Value>
     Ok(request)
 }
 
+pub(crate) const MAX_NODES: usize = 256;
+
 fn jobs(rt: &App, request: &Value, parent: &Scope) -> Result<Vec<Job>> {
     let goal = text(request, "goal");
     let list = request["subagents"]
         .as_array()
         .context("subagents required")?;
     ensure!(
-        !goal.is_empty() && (1..=8).contains(&list.len()),
+        !goal.is_empty() && (1..=MAX_NODES).contains(&list.len()),
         "invalid subagent request"
     );
     let mut jobs = Vec::with_capacity(list.len());
     let mut assigned = HashSet::new();
+    let mut writers = 0;
     let mut steps = Vec::new();
     for (index, agent) in list.iter().enumerate() {
         // A unique, short display name can double as a dependency key.
@@ -194,6 +197,8 @@ fn jobs(rt: &App, request: &Value, parent: &Scope) -> Result<Vec<Job>> {
             "depends_on":agent.get("depends_on").cloned().unwrap_or(json!([]))}));
         let child = prepare(rt, agent, parent, goal)?;
         if let Some(paths) = child["allowed_write_paths"].as_array() {
+            writers += 1;
+            ensure!(writers <= 8, "too many edit nodes");
             ensure!(
                 request["allowed_write_paths"].is_array() && request["allowed_tools"].is_array(),
                 "team must explicitly allow edit tools and paths"
@@ -367,8 +372,13 @@ struct Graph {
     decomposition: Option<auto::Decomposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adaptive: Option<auto::Adaptive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phases: Option<auto::Phases>,
+    #[serde(default)]
+    recall_rounds: u8,
 }
 fn compile(rt: &App, b: &Value) -> Result<Graph> {
+    ensure!(b.get("phases").is_none(), "phases require auto_team");
     ensure!(
         b.get("review").is_none(),
         "put review on an individual subagent"
@@ -468,9 +478,15 @@ fn compile(rt: &App, b: &Value) -> Result<Graph> {
         selected,
         decomposition: None,
         adaptive: None,
+        phases: None,
+        recall_rounds: 0,
     })
 }
 pub(crate) async fn subagents(rt: &App, b: &Value) -> Result<Value> {
+    ensure!(
+        b.get("lesson_query").is_none(),
+        "lesson_query requires a durable team"
+    );
     let graph = compile(rt, b)?;
     ensure!(
         graph.jobs.iter().all(|j| j.review.is_none()),
@@ -523,6 +539,19 @@ async fn schedule(
                             .collect();
                     }
                 }
+            }
+            if pending.is_empty()
+                && graph.phases.as_ref().is_some_and(auto::Phases::remaining)
+                && results.iter().all(|r| r["status"] == "succeeded")
+            {
+                let worker = owner.context("phases require a durable team")?;
+                if at_limit || !worker.reserve_revision(&graph)? {
+                    return Ok(json!({"status":"paused"}));
+                }
+                let start = results.len();
+                auto::advance(rt, worker, &mut graph, &results).await?;
+                pending.extend(start..graph.jobs.len());
+                results.resize(graph.jobs.len(), Value::Null);
             }
             // A revision may have been in flight when the host paused.
             // It may also have introduced new jobs after the last failed job.

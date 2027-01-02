@@ -125,3 +125,48 @@ pub(super) fn lookup(rt: &App, owner: &str, request: &mut Value) -> Result<()> {
     );
     Ok(())
 }
+
+pub(super) async fn recall(rt: &App, graph: &mut Graph, query: &Value) -> Result<()> {
+    ensure!(
+        graph.parent.permits("recall_memory")
+            && graph
+                .parent
+                .memory_namespace
+                .as_deref()
+                .is_none_or(|ns| ns == "knowledge"),
+        "lesson recall outside parent scope"
+    );
+    let owner = &graph.parent.agent;
+    let roots = graph
+        .jobs
+        .iter_mut()
+        .filter(|j| j.dependencies.is_empty())
+        .collect::<Vec<_>>();
+    ensure!(
+        roots.iter().all(|j| j.review.is_none()
+            && j.request["discussion_only"] == true
+            && j.request["agent_id"] == *owner
+            && j.request.get("experience").is_none()),
+        "lesson recall requires unreviewed same-owner discussion roots"
+    );
+    let answer = crate::memory::semantic_memory(
+        rt,
+        &json!({"agent_id":owner,"namespace":"knowledge","query":query}),
+    )
+    .await?;
+    graph.recall_rounds = u8::from(answer["model_rounds"] == 1);
+    let refs: Vec<_> = answer["items"]
+        .as_array()
+        .context("missing lessons")?
+        .iter()
+        .filter(|v| v["kind"] == "team_lesson" && v["pinned"] == true)
+        .take(3)
+        .map(|v| json!({"key":v["key"],"version":v["version"]}))
+        .collect();
+    if !refs.is_empty() {
+        for root in roots {
+            root.request["experience"] = json!(refs);
+        }
+    }
+    Ok(())
+}

@@ -265,3 +265,171 @@ fn distinct_reviewer_must_not_share_a_worker_fallback() -> Result<()> {
     Harness::open(dir.path().join("state"), cfg, vec![], None)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn phase_checkpoints_survive_restart_and_expand_one_graph_past_24() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace = calls.clone();
+    let model = Arc::new(move |r: ModelRequest| {
+        let trace = trace.clone();
+        async move {
+            if r.functions.is_empty() {
+                return Ok(json!({"role":"assistant","content":"evidence"}));
+            }
+            let data: Value = serde_json::from_str(r.messages[1]["content"].as_str().unwrap())?;
+            let mut log = trace.lock().unwrap();
+            if !log.is_empty() {
+                assert_eq!(data["prior_results"][0]["reply"], "evidence");
+            }
+            log.push(data);
+            let tasks:Vec<_>=(0..8).map(|i|json!({"id":format!("n{i}"),"role":"discuss","task":"inspect","depends_on":if i==7{(0..7).map(|k|format!("n{k}")).collect::<Vec<_>>()}else{vec![]}})).collect();
+            let plan = json!({"subagents":tasks,"result_id":"n7"});
+            Ok(
+                json!({"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"plan","function":{"name":"submit_team_plan","arguments":plan.to_string()}}]}),
+            )
+        }
+    });
+    let open = || {
+        Harness::open(
+            dir.path().join("state"),
+            json!({}),
+            vec![],
+            Some(model.clone()),
+        )
+    };
+    let h = open()?;
+    let ack=h.auto_team(json!({"goal":"deliver","phases":["audit","code","test","report"],"yield_after_waves":2})).await?;
+    let id = ack["team_id"].as_str().unwrap();
+    let first = settled(&h, id).await?;
+    assert_eq!(first["status"], "paused", "{first}");
+    let original = first["results"][0]["task_id"].clone();
+    drop(h);
+    let h = open()?;
+    for _ in 0..12 {
+        h.resume_team(id).await?;
+        let snapshot = settled(&h, id).await?;
+        if snapshot["status"] == "succeeded" {
+            break;
+        }
+        assert_eq!(snapshot["status"], "paused");
+    }
+    let r = h.team_status(id)?;
+    assert_eq!(r["status"], "succeeded");
+    assert_eq!(r["results"].as_array().unwrap().len(), 32);
+    assert_eq!(r["results"][0]["task_id"], original);
+    assert_eq!(r["usage"]["planning_rounds"], 4);
+    assert_eq!(r["usage"]["model_rounds"], 36);
+    assert_eq!(r["phase"]["number"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_dag_checks_cycles_and_preserves_tool_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let h = Harness::open(
+        dir.path().join("state"),
+        json!({"permissions":{"files_read":true}}),
+        vec![],
+        Some(Arc::new(|_: ModelRequest| async {
+            Ok(json!({"role":"assistant","content":"ok"}))
+        })),
+    )?;
+    let mut tasks:Vec<_>=(0..256).map(|i|json!({"id":format!("n{i}"),"task":"test","depends_on":if i==0{vec![]}else{vec![format!("n{}",i-1)]}})).collect();
+    let ok = h
+        .subagents(json!({"goal":"loop","subagents":tasks}))
+        .await?;
+    assert_eq!(ok["results"].as_array().unwrap().len(), 256);
+    assert_eq!(ok["status"], "succeeded");
+    let mut scans =
+        vec![json!({"mode":"read_only","allowed_tools":["list_files"],"task":"inspect"}); 32];
+    assert!(
+        h.subagents(json!({"goal":"inspect","subagents":scans}))
+            .await
+            .is_err()
+    );
+    let mixed = h
+        .subagents(json!({"goal":"inspect","allowed_tools":["list_files"],"subagents":scans}))
+        .await?;
+    assert_eq!(mixed["status"], "succeeded");
+    scans[31]["allowed_tools"] = json!(["apply_patch_set"]);
+    assert!(
+        h.subagents(json!({"goal":"inspect","allowed_tools":["list_files"],"subagents":scans}))
+            .await
+            .is_err()
+    );
+    tasks[0]["depends_on"] = json!(["n255"]);
+    assert!(
+        h.subagents(json!({"goal":"cycle","subagents":tasks}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lesson_search_reranks_promoted_records_before_dispatch() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let model = Arc::new(|r: ModelRequest| async move {
+        if r.functions
+            .first()
+            .is_some_and(|f| f["function"]["name"] == "submit_team_plan")
+        {
+            let plan = json!({"subagents":[{"id":"one","role":"discuss","task":"reuse","depends_on":[]}],"result_id":"one"});
+            return Ok(
+                json!({"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"plan","function":{"name":"submit_team_plan","arguments":plan.to_string()}}]}),
+            );
+        }
+        if !r.functions.is_empty() {
+            assert_eq!(r.functions[0]["function"]["name"], "select_memories");
+            return Ok(
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"select","type":"function","function":{"name":"select_memories","arguments":"{\"indices\":[0]}"}}]}),
+            );
+        }
+        let body = r.messages[1]["content"].as_str().unwrap();
+        if body.starts_with("reuse") {
+            assert!(body.contains("offline verification"), "{body}");
+        }
+        Ok(json!({"role":"assistant","content":"offline verification"}))
+    });
+    let open = || {
+        Harness::open(
+            d.path().join("state"),
+            json!({"memory":{"semantic_search":true}}),
+            vec![],
+            Some(model.clone()),
+        )
+    };
+    let app = open()?;
+    let a = app
+        .submit_team(
+            json!({"goal":"save","result_id":"a","subagents":[{"id":"a","task":"inspect"}]}),
+        )
+        .await?;
+    let id = a["team_id"].as_str().unwrap();
+    settled(&app, id).await?;
+    let r = app.team_memory(id, json!({"action":"archive"}))?;
+    app.team_memory(
+        id,
+        json!({"action":"promote","version":r["record"]["version"]}),
+    )?;
+    drop(app);
+    let app = open()?;
+    assert!(app.submit_team(json!({"goal":"learn","denied_tools":["recall_memory"],"lesson_query":"离线验收","subagents":[{"task":"reuse"}]})).await.is_err());
+    let ack = app
+        .submit_team(
+            json!({"goal":"learn","lesson_query":"离线验收","subagents":[{"task":"reuse"}]}),
+        )
+        .await?;
+    let final_state = settled(&app, ack["team_id"].as_str().unwrap()).await?;
+    assert_eq!(final_state["usage"]["recall_rounds"], 1);
+    assert_eq!(final_state["usage"]["model_rounds"], 2);
+    let rolling = app
+        .auto_team(json!({"goal":"learn","lesson_query":"离线验收","phases":["inspect","report"]}))
+        .await?;
+    let report = settled(&app, rolling["team_id"].as_str().unwrap()).await?;
+    assert_eq!(report["status"], "succeeded", "{report}");
+    assert_eq!(report["usage"]["recall_rounds"], 1);
+    assert_eq!(report["usage"]["model_rounds"], 5);
+    Ok(())
+}

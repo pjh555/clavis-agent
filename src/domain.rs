@@ -131,8 +131,12 @@ impl Action {
 }
 /// Stable topological order. No side effects during planning.
 pub fn plan(value: &Value) -> Result<VecDeque<Action>> {
+    bounded_plan(value, MAX_STEPS)
+}
+
+pub(crate) fn bounded_plan(value: &Value, limit: usize) -> Result<VecDeque<Action>> {
     let steps = value["steps"].as_array().context("expected plan.steps")?;
-    ensure!((1..=MAX_STEPS).contains(&steps.len()), "invalid step count");
+    ensure!((1..=limit).contains(&steps.len()), "invalid step count");
     let mut ids = HashSet::new();
     let mut remaining = Vec::new();
     for (n, step) in steps.iter().enumerate() {

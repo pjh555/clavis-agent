@@ -12,6 +12,7 @@ pub struct Definition {
     pub kind: &'static str,
     pub line: usize,
     pub end_line: usize,
+    pub bytes: std::ops::Range<usize>,
 }
 
 pub struct Reference {
@@ -77,6 +78,7 @@ impl Scanner {
             kind,
             line: id.span().start().line,
             end_line: span.end().line,
+            bytes: span.byte_range(),
         });
         name
     }

@@ -12,6 +12,15 @@ use tokio::time::{sleep, timeout};
 type Calls = Arc<Mutex<Vec<Value>>>;
 
 fn fixture(root: &Path, facts: Value, edits: Value) -> Result<(Harness, Calls)> {
+    configured_fixture(root, facts, edits, false)
+}
+
+fn configured_fixture(
+    root: &Path,
+    facts: Value,
+    edits: Value,
+    semantic: bool,
+) -> Result<(Harness, Calls)> {
     let calls = Calls::default();
     let log = calls.clone();
     let provider = move |r: ModelRequest| {
@@ -52,7 +61,7 @@ fn fixture(root: &Path, facts: Value, edits: Value) -> Result<(Harness, Calls)> 
     };
     let app = Harness::open(
         root.join("state"),
-        json!({"memory":{"consolidation":true},"skills":{"enabled":false}}),
+        json!({"memory":{"consolidation":true,"semantic_search":semantic},"skills":{"enabled":false}}),
         vec![],
         Some(Arc::new(provider)),
     )?;
@@ -458,5 +467,50 @@ async fn expired_review_and_interrupted_worker_recovered_without_replay() -> Res
     let old = wait(&app, &json!({"namespace":"other","job_id":"running"})).await?;
     assert_eq!(old["status"], "interrupted");
     assert!(calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_language_merge_uses_existing_version_and_needs_review() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let (app, log) = configured_fixture(
+        d.path(),
+        sample(),
+        json!([{"op":"merge","key":"编译规范","facts":[0]}]),
+        true,
+    )?;
+    let seed = app.memory(
+        "write",
+        json!({"namespace":"build","key":"编译规范","value":"使用 Rust 工具链"}),
+    )?;
+    app.memory(
+        "write",
+        json!({"namespace":"elsewhere","key":"else","value":"private detail"}),
+    )?;
+    turn(&app, "cargo check").await?;
+    let job = start(&app).await?;
+    let review = wait(&app, &job).await?;
+    assert_eq!(review["status"], "pending_review", "{review}");
+    assert_eq!(
+        review["proposals"][0]["expected_version"],
+        seed["record"]["version"]
+    );
+    assert!(
+        !log.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("private detail")
+    );
+    assert_eq!(
+        app.memory("recall", json!({"namespace":"build"}))?["items"][0]["value"],
+        "使用 Rust 工具链"
+    );
+    app.memory_job("accept", ticket(&job, &review)).await?;
+    assert_eq!(
+        app.memory("recall", json!({"namespace":"build"}))?["items"][0]["value"],
+        "使用 Rust 工具链\ncargo check"
+    );
     Ok(())
 }

@@ -140,16 +140,25 @@ impl Worker {
         }
         let mut prior = std::collections::BTreeMap::new();
         let mut budget = 8192;
+        // Exact keys get first claim on the merge budget. When semantic
+        // search is enabled, include differently named, scoped prior facts
+        // in the same model call rather than using a second merge pipeline.
+        let semantic = Config::read(&self.rt.config)?.semantic_search;
+        let mut ranked = Vec::new();
         for fact in &candidates {
-            for old in db.recall(&fact.key, &self.agent, &self.ns, 4)? {
-                let key = text(&old, "key").to_owned();
-                let len = old.to_string().len();
-                if prior.contains_key(&key) || len > budget {
-                    continue;
-                }
-                budget -= len;
-                prior.insert(key, old);
+            ranked.extend(db.recall(&fact.key, &self.agent, &self.ns, 4)?);
+        }
+        if semantic {
+            ranked.extend(db.recall("", &self.agent, &self.ns, 24)?);
+        }
+        for old in ranked {
+            let key = text(&old, "key").to_owned();
+            let len = old.to_string().len();
+            if prior.contains_key(&key) || len > budget {
+                continue;
             }
+            budget -= len;
+            prior.insert(key, old);
         }
         ensure!(db.exec("UPDATE memory_jobs SET status='merging',rounds=2 WHERE id=? AND status='extracting'",
             [&self.job])?==1,"job no longer active");

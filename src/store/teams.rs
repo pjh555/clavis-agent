@@ -294,7 +294,7 @@ impl Store {
                 request["jobs"]
                     .as_array()
                     .is_some_and(|j| j.len() == mapping.len())
-                    && (1..=if paused{24}else{8}).contains(&mapping.len()),
+                    && (1..=crate::agent::MAX_NODES).contains(&mapping.len()),
                 "invalid team remapping"
             );
             ensure!(

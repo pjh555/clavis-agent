@@ -2,7 +2,7 @@
 #[path = "index/query.rs"]
 mod query;
 #[path = "index/scan.rs"]
-mod scan;
+pub(super) mod scan;
 #[path = "index/semantic.rs"]
 pub mod semantic;
 

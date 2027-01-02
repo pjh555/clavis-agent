@@ -341,3 +341,79 @@ mod symbols;
 
 #[path = "repository/semantic.rs"]
 mod semantic;
+
+#[test]
+#[ignore = "requires Linux namespaces, seccomp, Bubblewrap, GCC and Cargo"]
+fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='demo'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn answer()->u32{41}\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "initial"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let job = json!({"root":root,"commit":head,"goal":"fix answer","discover_rust":true,
+        "editable":["src/lib.rs"],"sandbox":"isolated_cargo","worktree":{"repairs":1,
+        "targets":{"src/lib.rs":{"anchor":"41","replace":true,"instruction":"return 42"}}}});
+    fs::write(root.join("job.json"), job.to_string()).unwrap();
+    let status = git(root, &["status", "--porcelain"]);
+    for final_value in ["40", "42"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_clavis-repo"))
+            .args(["--worktree", "-"])
+            .arg(root.join("job.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for code in [
+            "#[test] fn clavis_acceptance(){assert!(demo::answer()>0);}",
+            "#[test] fn clavis_acceptance(){assert_eq!(demo::answer(),42);}",
+            "43",
+            final_value,
+        ] {
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "{}",
+                json!({"role":"assistant","content":code})
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("test_rejected"));
+        let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            out.status.success(),
+            final_value == "42",
+            "{stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if final_value == "42" {
+            assert_eq!(last["repairs"], 1);
+            assert!(
+                last["patch"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tests/clavis_acceptance.rs")
+            );
+        } else {
+            assert_eq!(last["type"], "rolled_back");
+            assert!(stdout.contains("diagnostic"));
+        }
+        assert_eq!(git(root, &["status", "--porcelain"]), status);
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(root, &["worktree", "list"]).lines().count(), 1);
+    }
+}

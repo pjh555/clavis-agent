@@ -8,6 +8,8 @@ mod host;
 mod index;
 #[path = "clavis-repo/workspace.rs"]
 mod workspace;
+#[path = "clavis-repo/worktree.rs"]
+mod worktree;
 
 use anyhow::{Context, Result, bail, ensure};
 use clavis_agent::{Harness, Model};
@@ -31,13 +33,16 @@ async fn main() -> Result<()> {
         [mode, path, _] if mode == "--rename" => (path, None),
         [mode, path] if mode == "--inspect" => (path, None),
         [mode, path] if mode == "--stdio" => (path, Some(Arc::new(host_model))),
-        [mode, provider, path] if mode == "--provider" => {
+        [mode, provider, path] if mode == "--worktree" && provider == "-" => {
+            (path, Some(Arc::new(host_model)))
+        }
+        [mode, provider, path] if mode == "--provider" || mode == "--worktree" => {
             let raw: Value = serde_json::from_slice(&fs::read(provider)?)?;
             config["models"] = raw.get("models").context("models config required")?.clone();
             (path, None)
         }
         _ => bail!(
-            "usage: clavis-repo (--inspect | --stdio | --provider CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON | --rename JOB.json JSON"
+            "usage: clavis-repo (--inspect | --stdio | --provider CONFIG.json | --worktree CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON | --rename JOB.json JSON"
         ),
     };
     let mut job: Job = serde_json::from_slice(&fs::read(manifest)?)?;
@@ -65,7 +70,20 @@ async fn main() -> Result<()> {
     for dir in [&path, &root] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let (snapshot, entry) = repo.materialize(&job, &root)?;
+    let mut checkout = if args[0] == "--worktree" {
+        ensure!(
+            job.worktree.is_some() && job.commit.is_some(),
+            "worktree requires explicit plan and commit"
+        );
+        Some(git::Checkout::create(&job, &repo, &root)?)
+    } else {
+        None
+    };
+    let (mut snapshot, entry) = repo.materialize(&job, &root)?;
+    if checkout.is_some() && !snapshot.iter().any(|p| p == "tests") {
+        fs::create_dir(root.join("tests"))?;
+        snapshot.push("tests".into());
+    }
     let (name, check) = if job.cargo() {
         let program = rustc()?.with_file_name("cargo");
         let mut profile = json!({"program":program,"args":["test","--workspace","--frozen","--offline","--all-targets","--jobs","1"],"check_only":true,"snapshot":snapshot,"timeout_secs":40});
@@ -81,6 +99,15 @@ async fn main() -> Result<()> {
         )
     };
     config["execution"] = json!({"enabled":true,"sandbox":job.sandbox,"commands":{(name):check}});
+    if let Some(branch) = checkout.as_mut() {
+        let result = worktree::run(&repo, &job, &path, &config, model).await;
+        branch.remove()?;
+        repo.verify(&job)?;
+        if result.is_err() {
+            emit(json!({"type":"rolled_back","commit":repo.head}))?;
+        }
+        return emit(result?);
+    }
     config["permissions"]["native"] = json!(true);
     let rename = if args[0] == "--rename" {
         Some(index::semantic::Rename::prepare(&repo, &job, &root, &args[2]).await?)
@@ -175,7 +202,7 @@ async fn main() -> Result<()> {
         ensure!(checks == 2 && patches == 1, "missing rename approvals");
         result["rename"] = plan.verify().await?;
     }
-    let patch = repo.export(&job, &root, temp.path())?;
+    let patch = repo.export(&job, &root, temp.path(), None)?;
     emit(
         json!({"type":"result","commit":repo.head,"changed":job.editable,"workspace":workspace,"approvals":{"checks":checks,"patches":patches},"patch":patch,"report":result}),
     )

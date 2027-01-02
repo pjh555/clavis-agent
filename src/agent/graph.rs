@@ -25,7 +25,7 @@ pub(super) fn link(jobs: &mut [Job], steps: Vec<Value>) -> Result<()> {
         .enumerate()
         .map(|(i, j)| (j.id.clone(), i))
         .collect();
-    for step in plan(&json!({"steps":steps}))? {
+    for step in crate::domain::bounded_plan(&json!({"steps":steps}), MAX_NODES)? {
         ensure!(step.depends_on.len() <= 7, "too many direct dependencies");
         let i = indices[&step.step_id];
         jobs[i].dependencies = step.depends_on.iter().map(|key| indices[key]).collect();
@@ -65,7 +65,7 @@ pub(crate) fn revise_team(rt: &App, team: &str, input: &Value) -> Result<Value> 
     let change: Change = serde_json::from_value(input.clone())?;
     ensure!(
         !change.pending.is_empty()
-            && change.pending.len() <= 24
+            && change.pending.len() <= MAX_NODES
             && saved.results.len() == graph.jobs.len(),
         "invalid replacement"
     );

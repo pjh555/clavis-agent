@@ -314,7 +314,7 @@ async fn sample(rt: &App, policy: &Policy, error: Option<&str>) -> Result<Value>
         .await
 }
 
-async fn propose(rt: &App, b: &Value) -> Result<(Graph, Value)> {
+async fn propose(rt: &App, b: &Value, prior: Option<Value>) -> Result<(Graph, Value)> {
     let _permit = rt
         .team_planners
         .try_acquire()
@@ -325,7 +325,10 @@ async fn propose(rt: &App, b: &Value) -> Result<(Graph, Value)> {
     let deadline = Instant::now() + Duration::from_millis(ms);
     let mut base = b.clone();
     let adaptive = revise::configure(&mut base, limits)?;
-    let policy = Policy::read(rt, &base)?;
+    let mut policy = Policy::read(rt, &base)?;
+    if let Some(prior) = prior {
+        policy.input["prior_results"] = json!([prior]);
+    }
     ensure!(
         adaptive.is_none() || policy.roles.iter().all(|r| r.get("review").is_none()),
         "review cannot be combined with adapt"
@@ -375,12 +378,24 @@ pub(crate) async fn plan_team(rt: &App, b: &Value) -> Result<Value> {
         b.get("adapt").is_none(),
         "a fixed preview cannot authorize later revisions"
     );
-    let (graph, body) = propose(rt, b).await?;
+    let (graph, body) = propose(rt, b, None).await?;
     Ok(json!({"ok":true,"status":"planned","decomposition":graph.decomposition,"team":body}))
 }
 
 pub(crate) async fn auto_team(rt: &App, b: &Value) -> Result<Value> {
-    let (graph, _) = propose(rt, b).await?;
+    let mut base = b.clone();
+    let fields = base.as_object_mut().context("expected team request")?;
+    let lesson = fields.remove("lesson_query");
+    let phases = fields
+        .remove("phases")
+        .map(|p| Phases::new(&base, p))
+        .transpose()?;
+    let first = phases.as_ref().map(Phases::request);
+    let (mut graph, _) = propose(rt, first.as_ref().unwrap_or(&base), None).await?;
+    if let Some(query) = lesson {
+        experience::recall(rt, &mut graph, &query).await?;
+    }
+    graph.phases = phases;
     let decomposition = json!(graph.decomposition);
     let adaptive = graph.adaptive.is_some();
     let mut ack = durable::launch(rt, id(), graph, None)?;
@@ -389,4 +404,94 @@ pub(crate) async fn auto_team(rt: &App, b: &Value) -> Result<Value> {
         ack["adaptive"] = json!(true);
     }
     Ok(ack)
+}
+
+/// Keep the host roadmap stable. Only the active phase is expanded into jobs.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Phases {
+    base: Value,
+    goals: Vec<String>,
+    current: usize,
+    extra_rounds: usize,
+}
+impl Phases {
+    fn new(base: &Value, raw: Value) -> Result<Self> {
+        let goals: Vec<String> = serde_json::from_value(raw)?;
+        ensure!(
+            (2..=32).contains(&goals.len())
+                && goals
+                    .iter()
+                    .all(|g| !g.trim().is_empty() && g.len() <= 2048)
+                && !text(base, "goal").trim().is_empty()
+                && text(base, "goal").len() <= 4096
+                && ["roles", "adapt", "source_team_id", "auto_continue"]
+                    .iter()
+                    .all(|k| base.get(k).is_none()),
+            "expected 2-32 discussion phases without custom roles or adaptive edits"
+        );
+        Ok(Self {
+            base: base.clone(),
+            goals,
+            current: 0,
+            extra_rounds: 0,
+        })
+    }
+    fn request(&self) -> Value {
+        let mut req = self.base.clone();
+        req["goal"] = json!(format!(
+            "{}\nPhase {}/{}: {}",
+            text(&self.base, "goal"),
+            self.current + 1,
+            self.goals.len(),
+            self.goals[self.current]
+        ));
+        req
+    }
+    pub(super) fn remaining(&self) -> bool {
+        self.current + 1 < self.goals.len()
+    }
+    pub(super) fn project(&self, v: &mut Value) {
+        v["phase"] = json!({"number":self.current+1,"count":self.goals.len(),"goal":self.goals[self.current]});
+        for key in ["planning_rounds", "model_rounds"] {
+            v["usage"][key] =
+                json!(v["usage"][key].as_u64().unwrap_or_default() + self.extra_rounds as u64);
+        }
+    }
+}
+
+pub(super) async fn advance(
+    rt: &App,
+    owner: &durable::Run,
+    graph: &mut Graph,
+    results: &[Value],
+) -> Result<()> {
+    let phase = graph.phases.as_mut().context("missing phases")?;
+    let prev = graph.selected.context("missing phase result")?;
+    let prior = handoff(&graph.jobs[prev].id, text(&results[prev], "reply"));
+    phase.current += 1;
+    let (next, _) = propose(rt, &phase.request(), Some(prior)).await?;
+    let offset = graph.jobs.len();
+    ensure!(offset + next.jobs.len() <= MAX_NODES, "phase limit");
+    let plan = next.decomposition.context("missing phase plan")?;
+    phase.extra_rounds += usize::from(plan.attempts);
+    let mut keys: HashSet<_> = graph.jobs.iter().map(|j| j.id.clone()).collect();
+    for mut job in next.jobs {
+        job.id = format!("phase{}-{}", phase.current + 1, job.id);
+        ensure!(
+            valid_key(&job.id) && keys.insert(job.id.clone()),
+            "duplicate phase id"
+        );
+        for d in &mut job.dependencies {
+            *d += offset;
+        }
+        if job.dependencies.is_empty() {
+            job.dependencies.push(prev);
+        }
+        graph.jobs.push(job);
+    }
+    graph.selected = Some(offset + next.selected.context("missing phase output")?);
+    let mapping: Vec<_> = (0..graph.jobs.len())
+        .map(|i| (i < offset).then_some(i))
+        .collect();
+    owner.checkpoint(graph, Some(&mapping))
 }
