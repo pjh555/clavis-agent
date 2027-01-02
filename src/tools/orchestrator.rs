@@ -86,10 +86,20 @@ impl Runtime {
         if let Some(permit) = start {
             permit.send(Progress::ToolStarted(item.clone()));
         }
+        // Give the validated command profile time to terminate and reap its children.
+        let timeout_secs = if self.is_check(a) {
+            self.config["execution"]["commands"][text(&a.args, "name")]["timeout_secs"]
+                .as_u64()
+                .unwrap_or(0)
+                .max(40)
+                + 5
+        } else {
+            45
+        };
         let outcome = tokio::select! {
             biased;
             _ = running.stop.cancelled()=>None,
-            r=timeout(Duration::from_secs(45),
+            r=timeout(Duration::from_secs(timeout_secs),
                 tool.invoke(self,w,a,&op,resources.clone(),skills.as_deref()))=>Some(r)
         };
         drop(running);

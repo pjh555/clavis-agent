@@ -10,7 +10,6 @@ use std::{
     env, fs,
     io::{self, BufRead, IsTerminal},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
     time::Duration,
 };
 use tokio::{
@@ -83,7 +82,9 @@ const INTERACTIVE: &str = r#"输入文字或一行 JSON，如 {"type":"ping"}。
 /ping  /stop  /audio.start  /audio.stop   /quit
 /delegate 目标  /tasks  /steer 任务ID 新要求
 /help 显示本提示。"#;
-const TOKEN: &str = "x-clavis-token";
+#[path = "common/daemon.rs"]
+mod daemon;
+use daemon::{TOKEN, port};
 
 struct ClientConfig {
     http: u16,
@@ -93,52 +94,14 @@ struct ClientConfig {
 
 impl ClientConfig {
     fn load() -> Result<Self> {
-        let home = PathBuf::from(env::var_os("HOME").context("HOME required")?);
-        let custom = env::var_os("CLAVIS_AGENT_CONFIG");
-        let path = custom
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config/clavis/agent.json"));
-        let cfg: Value = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid agent config")?,
-            Err(e) if custom.is_none() && e.kind() == io::ErrorKind::NotFound => json!({}),
-            Err(e) => return Err(e).context("cannot read agent config"),
-        };
-        ensure!(cfg.is_object(), "invalid agent config");
-        let dir = env::var_os("CLAVIS_AGENT_STATE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/state/clavis-agent"));
-        let file = dir.join("api-token");
-        let meta =
-            fs::symlink_metadata(&file).context("missing api-token, start clavis-agentd first")?;
-        ensure!(
-            meta.is_file() && meta.permissions().mode() & 0o077 == 0 && meta.len() <= 1024,
-            "api-token must be a private regular file"
-        );
-        let raw = fs::read_to_string(file)?;
-        let key = raw.trim();
-        ensure!(
-            key.len() >= 24 && key.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid api-token"
-        );
-        let mut token = HeaderValue::from_str(key)?;
-        token.set_sensitive(true);
+        let cfg = daemon::config()?;
+        let token = daemon::token()?;
         Ok(Self {
             http: port(&cfg["port"], 8765)?,
             ws: port(&cfg["realtime"]["port"], 8766)?,
             token,
         })
     }
-}
-
-fn port(v: &Value, default: u16) -> Result<u16> {
-    if v.is_null() {
-        return Ok(default);
-    }
-    v.as_u64()
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|p| *p != 0)
-        .context("invalid port")
 }
 
 fn id(value: &str) -> Result<&str> {

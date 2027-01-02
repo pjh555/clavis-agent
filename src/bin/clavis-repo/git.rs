@@ -535,55 +535,6 @@ fn write(root: &Path, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Private linked checkout. Materialize only pinned regular blobs, never run
-/// checkout filters, hooks, or reset the source worktree.
-pub struct Checkout<'a> {
-    source: &'a Path,
-    path: &'a str,
-    attached: bool,
-}
-
-impl<'a> Checkout<'a> {
-    pub fn create(job: &'a Job, repo: &Repo, root: &'a Path) -> Result<Self> {
-        let path = root.to_str().context("non UTF-8 checkout")?;
-        ensure!(
-            job.cargo() && !root.starts_with(&job.root) && root.read_dir()?.next().is_none(),
-            "expected empty private Cargo checkout"
-        );
-        git(
-            &job.root,
-            &[
-                "worktree",
-                "add",
-                "--no-checkout",
-                "--detach",
-                path,
-                &repo.head,
-            ],
-        )?;
-        let checkout = Self {
-            source: &job.root,
-            path,
-            attached: true,
-        };
-        git(root, &["read-tree", &repo.head])?;
-        ensure!(revision(root)? == repo.head, "unexpected checkout revision");
-        Ok(checkout)
-    }
-
-    pub fn remove(&mut self) -> Result<()> {
-        if self.attached {
-            git(self.source, &["worktree", "remove", "--force", self.path])?;
-            self.attached = false;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Checkout<'_> {
-    fn drop(&mut self) {
-        if self.remove().is_err() {
-            eprintln!("failed to unregister private checkout {}", self.path);
-        }
-    }
-}
+#[path = "git/checkout.rs"]
+mod checkout;
+pub use checkout::{Checkout, watch};

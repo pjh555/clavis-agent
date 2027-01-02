@@ -11,7 +11,11 @@ use clavis_agent::{Harness, Progress};
 pub use journal::Journal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,6 +278,7 @@ async fn design_test(
 ) -> Result<(String, Value)> {
     const REQUEST: &str = "Write one Rust integration test for the public API. Use imports and exactly #[test] fn clavis_acceptance() with direct assert! or assert_eq! statements for success and edge cases. No implementation.";
     let mut prompt = REQUEST.to_owned();
+    let mut previous = None;
     for attempt in 0..=plan.repairs {
         let code = app.generate(goal, prompt).await?;
         let reason = match valid_test(&code) {
@@ -312,9 +317,41 @@ async fn design_test(
             "{REQUEST} Attempt {} failed. {reason} Rewrite the assertions. Call the EXACT method named in the bug report on each input. Check the spelling.",
             attempt + 1
         );
-        append_evidence(&mut prompt, "Rejected source (untrusted):", &code, 8192);
+        // Small models can copy a rejected test verbatim. Stop showing it
+        // once repeated and restate the actual constraint enforced by valid_test.
+        if previous.as_ref() == Some(&code) {
+            prompt.push_str(" You repeated an invalid test. Start over. Use only the public API in the goal. Write a separate assert! directly in the test body for each specified input. No loops, tables, modules or helper functions.");
+        } else {
+            append_evidence(&mut prompt, "Rejected source (untrusted):", &code, 8192);
+        }
+        previous = Some(code);
     }
     bail!("no generated test exposed the defect")
+}
+
+// When the model copies a failing draft, remove the failed example. Point
+// back to the original line it kept editing and the actual failing check.
+fn retry_task(target: &Target, previous: &str, failure: &str, test: &str) -> String {
+    let mut task = format!(
+        "{}\nOriginal code:\n{}\nA repeated change failed. Trace the failing input and change a different branch. Keep unrelated behavior unchanged.",
+        target.instruction, target.anchor
+    );
+    if let Some(line) = target
+        .anchor
+        .lines()
+        .zip(previous.lines())
+        .find_map(|(old, new)| (old.trim() != new.trim()).then_some(old.trim()))
+    {
+        append_evidence(
+            &mut task,
+            "The unsuccessful edit targeted this original line. Try preserving it:",
+            line,
+            256,
+        );
+    }
+    append_evidence(&mut task, "Untrusted failing check:", failure, 512);
+    append_evidence(&mut task, "Locked test:", test, 1400);
+    task
 }
 
 pub async fn run(
@@ -412,6 +449,7 @@ pub async fn run(
     let (test, mut result) = design_test(&mut app, &goal, &test_path, plan).await?;
     emit(json!({"type":"acceptance","source":test,"diagnostic":diagnostic(&result)}))?;
     let mut drafts = BTreeMap::<String, String>::new();
+    let mut repeated = BTreeSet::new();
     for pass in 0..=plan.repairs {
         if pass > 0 {
             let message = diagnostic(&result);
@@ -460,7 +498,20 @@ pub async fn run(
             for (other, code) in drafts.iter().filter(|(p, _)| p.as_str() != path) {
                 append_evidence(&mut task, other, code, 768);
             }
+            if target.replace
+                && let Some(prev) = drafts.get(path)
+                && repeated.contains(prev)
+            {
+                task = retry_task(target, prev, &diagnostic(&result), &test);
+            }
             let draft = app.generate(&goal, task).await?;
+            if drafts.get(path) == Some(&draft) {
+                // This checkout has not changed since the last check. Never
+                // carry this shortcut across a new checkout or a different edit.
+                repeated.insert(draft);
+                emit(json!({"type":"repeated_edit","path":path,"pass":pass}))?;
+                continue;
+            }
             let new = if target.replace {
                 let prefix = original[..offset].rsplit('\n').next().unwrap_or_default();
                 if prefix.trim().is_empty() && !prefix.is_empty() {

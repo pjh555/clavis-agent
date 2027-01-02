@@ -1,4 +1,4 @@
-//! One queue per daemon. The durable goal is the only copy of execution state.
+//! One queue per daemon. Local goals own checkpoints. Repository jobs own a client connection.
 use super::*;
 use crate::runtime::Runtime;
 use serde::Deserialize;
@@ -13,9 +13,20 @@ pub(crate) struct Job {
     #[serde(skip)]
     reason: &'static str,
 }
+fn check_queue(tx: &Transaction<'_>) -> Result<()> {
+    let depth: usize = tx.query_row(
+        "SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task
+         WHERE t.status IN ('paused','running','cancelling','waiting_approval')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(depth < 256, "scheduler full");
+    Ok(())
+}
+
 impl Job {
     pub(super) fn insert(&self, tx: &Transaction<'_>, w: &Work) -> Result<()> {
-        ensure!(tx.query_row("SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status IN ('paused','running','waiting_approval')",[],|r|r.get::<_,u32>(0))?<256,"scheduler full");
+        check_queue(tx)?;
         for dep in &self.depends_on {
             ensure!(
                 tx.query_row(
@@ -139,28 +150,77 @@ pub(super) fn authorize(tx: &Transaction<'_>, task: &str, automatic: bool) -> Re
     Ok(())
 }
 impl Store {
+    // The daemon owns admission, the connected CLI owns execution. There is
+    // deliberately no goal checkpoint: only the client can recreate its checkout.
+    pub(crate) fn queue_repo(&self, task: &str, sid: &str) -> Result<()> {
+        self.write(|tx| {
+            check_queue(tx)?;
+            tx.execute("INSERT INTO tasks(id,sid,prompt,status) VALUES(?,?,'','paused')",[task,sid])?;
+            tx.execute("INSERT INTO scheduled(task,priority,due,deps,notify,route,reason) VALUES(?,0,unixepoch(),'[]',0,'repo','worktree')",[task])?;
+            Ok(())
+        })
+    }
+
+    // Only the owner of the socket can acknowledge an active job. A concurrent
+    // interrupt invalidates success, even if the client has finished its checks.
+    pub(crate) fn finish_repo(&self, task: &str, status: &str) -> Result<()> {
+        ensure!(
+            matches!(status, "succeeded" | "failed" | "cancelled"),
+            "invalid outcome"
+        );
+        let updated = self.exec(
+            "UPDATE tasks SET status=?1 WHERE id=?2 AND
+             (status='running' OR (status='cancelling' AND ?1='cancelled'))",
+            [status, task],
+        )?;
+        ensure!(updated == 1, "stale repository lease");
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_repo(&self, task: &str) -> Result<usize> {
+        self.exec(
+            "UPDATE tasks SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'interrupted' END
+             WHERE id=? AND status IN ('paused','running','cancelling')",
+            [task],
+        )
+    }
+
+    pub(crate) fn repo_status(&self, task: &str) -> Result<String> {
+        Ok(self
+            .db()
+            .query_row("SELECT status FROM tasks WHERE id=?", [task], |r| r.get(0))?)
+    }
+
     // Called under ThreadManager's admission mutex, including manual resume
     // and ticket redemption. Neither may exceed the scheduler's active cap.
     pub(crate) fn check_slot(&self, task: &str, limit: usize) -> Result<()> {
         ensure!(!self.db().query_row("SELECT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions m ON m.id=ms.mission WHERE ms.task=? AND m.paused=1)",[task],|r|r.get::<_,bool>(0))?,"mission paused");
-        let full:bool=self.db().query_row("SELECT EXISTS(SELECT 1 FROM scheduled WHERE task=?1) AND (SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status='running')>=?2",params![task,limit],|r|r.get(0))?;
+        let full:bool=self.db().query_row("SELECT EXISTS(SELECT 1 FROM scheduled WHERE task=?1) AND (SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status IN ('running','cancelling'))>=?2",params![task,limit],|r|r.get(0))?;
         ensure!(!full, "scheduler capacity exhausted");
         Ok(())
     }
     pub(crate) fn scheduled(&self) -> Result<Vec<Value>> {
-        self.query("SELECT json_object('task_id',t.id,'session_id',t.sid,'priority',s.priority,'due',s.due,'depends_on',json(s.deps),'route',s.route,'reason',s.reason,'status',CASE WHEN t.status='paused' AND g.phase='queued' THEN 'queued' ELSE t.status END,'phase',g.phase) FROM scheduled s JOIN tasks t ON t.id=s.task JOIN goal_runs g ON g.task=t.id ORDER BY (t.status IN ('paused','running','waiting_approval')) DESC,s.rowid DESC LIMIT 256",[])
+        self.query(
+            "SELECT json_object('task_id',t.id,'session_id',t.sid,'priority',s.priority,'due',s.due,
+                'depends_on',json(s.deps),'route',s.route,'reason',s.reason,
+                'status',CASE WHEN t.status='paused' AND (s.route='repo' OR g.phase='queued')
+                THEN 'queued' ELSE t.status END,'phase',g.phase)
+             FROM scheduled s JOIN tasks t ON t.id=s.task LEFT JOIN goal_runs g ON g.task=t.id
+             ORDER BY (t.status IN ('paused','running','cancelling','waiting_approval')) DESC,s.rowid DESC LIMIT 256",
+            [],
+        )
     }
     pub(crate) fn ready_jobs(&self, limit: usize) -> Result<Vec<Value>> {
         self.write(|tx|{
             expire_approvals(tx)?;
             tx.execute("UPDATE tasks SET status='cancelled',checkpoint=NULL,reply='dependency did not succeed'
-              WHERE status='paused' AND id IN (SELECT s.task FROM scheduled s, json_each(s.deps) d JOIN tasks p ON p.id=d.value WHERE p.status NOT IN ('running','paused','waiting_approval','succeeded'))",[])?;
-            let running:usize=tx.query_row("SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status='running'",[],|r|r.get(0))?;
-            rows(tx,"SELECT json_object('task_id',t.id,'session_id',t.sid,'generation',g.generation)
-              FROM scheduled s JOIN tasks t ON t.id=s.task JOIN goal_runs g ON g.task=t.id
-              WHERE t.status='paused' AND t.checkpoint IS NOT NULL AND t.approval IS NULL AND s.due<=unixepoch()
+              WHERE status='paused' AND id IN (SELECT s.task FROM scheduled s, json_each(s.deps) d JOIN tasks p ON p.id=d.value WHERE p.status NOT IN ('running','cancelling','paused','waiting_approval','succeeded'))",[])?;
+            let running:usize=tx.query_row("SELECT count(*) FROM scheduled s JOIN tasks t ON t.id=s.task WHERE t.status IN ('running','cancelling')",[],|r|r.get(0))?;
+            rows(tx,"SELECT json_object('task_id',t.id,'session_id',t.sid,'generation',g.generation,'route',s.route)
+              FROM scheduled s JOIN tasks t ON t.id=s.task LEFT JOIN goal_runs g ON g.task=t.id
+              WHERE t.status='paused' AND (s.route='repo' OR t.checkpoint IS NOT NULL) AND t.approval IS NULL AND s.due<=unixepoch()
               AND NOT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions m ON m.id=ms.mission WHERE ms.task=s.task AND m.paused=1)
-              AND (g.phase IN ('queued','restart','shutdown') OR (g.phase='slice' AND json_extract(t.checkpoint,'$[1].durable.auto_resume_slices')=1))
+              AND (s.route='repo' OR g.phase IN ('queued','restart','shutdown') OR (g.phase='slice' AND json_extract(t.checkpoint,'$[1].durable.auto_resume_slices')=1))
               AND NOT EXISTS(SELECT 1 FROM json_each(s.deps) d LEFT JOIN tasks p ON p.id=d.value WHERE p.status IS NOT 'succeeded')
               ORDER BY s.priority+(unixepoch()-max(s.due,s.last_run))/30 DESC,s.last_run,s.rowid LIMIT ?",[limit.saturating_sub(running)])
         })

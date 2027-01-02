@@ -372,7 +372,7 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
         let automatic = final_value.starts_with("pub");
         if automatic {
             job["editable"] = json!(["src/other.rs", "src/lib.rs"]);
-            job["worktree"] = json!({"repairs":1,"select_functions":true,"explore":true});
+            job["worktree"] = json!({"repairs":2,"select_functions":true,"explore":true});
         }
         fs::write(root.join("job.json"), job.to_string()).unwrap();
         let status = git(root, &["status", "--porcelain"]);
@@ -446,6 +446,11 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
             assert_eq!(git(root, &["worktree", "list"]).lines().count(), 1);
         }
         let mut child = start();
+        let wrong = if automatic {
+            "pub fn answer()->u32{43}"
+        } else {
+            "43"
+        };
         for code in [
             if automatic {
                 "#[test] fn clavis_acceptance(){assert_eq!(demo::missing(),42);}"
@@ -453,9 +458,12 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
                 "#[test] fn clavis_acceptance(){assert!(demo::answer()>0);}"
             },
             "#[test] fn clavis_acceptance(){assert_eq!(demo::answer(),42);}",
-            "43",
-            final_value,
-        ] {
+            wrong,
+        ]
+        .into_iter()
+        .chain(automatic.then_some(wrong))
+        .chain([final_value])
+        {
             writeln!(
                 child.stdin.as_mut().unwrap(),
                 "{}",
@@ -473,6 +481,22 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
         if automatic {
             assert_eq!(stdout.matches("replayed").count(), 4);
             assert!(stdout.contains("must compile and fail at runtime"));
+            let events: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let i = events
+                .iter()
+                .position(|e| e["type"] == "repeated_edit")
+                .unwrap();
+            assert_eq!(events[i]["path"], "src/lib.rs");
+            assert_eq!(events[i]["pass"], 1);
+            assert_eq!(events[i + 1]["type"], "model.request");
+            let retry = events[i + 1]["messages"].to_string();
+            assert!(
+                retry.contains("A repeated change failed") && !retry.contains("Previous attempt:")
+            );
+            // Two attempted edits reached Cargo. The duplicate created no extra operation.
             let turns = history();
             let states: Vec<_> = turns
                 .as_array()
@@ -501,7 +525,7 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
             String::from_utf8_lossy(&out.stderr)
         );
         if final_value != "40" {
-            assert_eq!(last["repairs"], 1);
+            assert_eq!(last["repairs"], if automatic { 2 } else { 1 });
             assert_eq!(last["changed"], json!(["src/lib.rs"]));
             assert!(!last["patch"].as_str().unwrap().contains("other.rs"));
             assert!(

@@ -110,6 +110,16 @@ impl ThreadManager {
             ..Default::default()
         }
     }
+    pub(crate) fn admit_repo(&self, db: &Store, task: &str) -> Result<bool> {
+        let _admission = self.active.lock().unwrap();
+        db.check_slot(task, self.slots)?;
+        Ok(db.exec(
+            "UPDATE tasks SET status='running' WHERE id=? AND status='paused'
+            AND EXISTS(SELECT 1 FROM scheduled WHERE task=tasks.id AND route='repo')",
+            [task],
+        )? == 1)
+    }
+
     pub fn submit<'a>(
         &'a self,
         db: &'a Store,

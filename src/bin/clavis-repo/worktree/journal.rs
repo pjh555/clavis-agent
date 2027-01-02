@@ -9,6 +9,7 @@ use std::{
 };
 
 pub struct Journal {
+    _recording: Option<crate::host::Recording>,
     dir: PathBuf,
     lock: File,
     next: usize,
@@ -31,7 +32,12 @@ impl Journal {
         );
         let lock = File::open(&dir)?;
         lock.try_lock()?;
-        let j = Self { dir, lock, next: 0 };
+        let mut j = Self {
+            _recording: None,
+            dir,
+            lock,
+            next: 0,
+        };
         let path = j.dir.join("job.json");
         if path.exists() {
             ensure!(fs::read(path)? == manifest, "session job changed");
@@ -57,6 +63,7 @@ impl Journal {
                 "missing turn {i}"
             );
         }
+        j._recording = Some(crate::host::record_session(&j.dir, &j.lock)?);
         emit(json!({"type":"session","turns":turns}))?;
         Ok(j)
     }

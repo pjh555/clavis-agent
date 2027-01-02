@@ -1,3 +1,7 @@
+#[path = "host/events.rs"]
+mod events;
+pub(crate) use events::{Recording, replay, start as record_session};
+
 use anyhow::{Context, Result, ensure};
 use clavis_agent::ModelRequest;
 use serde_json::{Value, json};
@@ -9,13 +13,14 @@ use std::{
 
 pub fn emit(body: Value) -> Result<()> {
     let mut out = io::stdout().lock();
+    events::record(&body)?;
     serde_json::to_writer(&mut out, &body)?;
     writeln!(out)?;
     out.flush()?;
     Ok(())
 }
 
-pub fn receive() -> Result<Value> {
+fn read_line() -> Result<Value> {
     use std::io::Read;
     let mut buffer = String::new();
     io::stdin().lock().take(1_048_577).read_line(&mut buffer)?;
@@ -26,15 +31,19 @@ pub fn receive() -> Result<Value> {
     Ok(serde_json::from_str(&buffer)?)
 }
 
-pub async fn host_model(req: ModelRequest) -> Result<Value> {
-    emit(json!({"type":"model.request","messages":req.messages,"tools":req.functions}))?;
+pub async fn receive() -> Result<Value> {
     // A blocked stdin read must not pin Tokio shutdown after a worktree
     // interrupt. This CLI exits after cancellation and never reuses stdin.
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(receive());
+        let _ = tx.send(read_line());
     })?;
-    let response = rx.await??;
+    rx.await?
+}
+
+pub async fn host_model(req: ModelRequest) -> Result<Value> {
+    emit(json!({"type":"model.request","messages":req.messages,"tools":req.functions}))?;
+    let response = receive().await?;
     ensure!(
         response["role"] == "assistant",
         "expected one assistant message"

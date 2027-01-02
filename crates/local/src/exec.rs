@@ -329,9 +329,15 @@ impl Profiles {
                     "snapshot requires files_read, check_only and a supported build backend"
                 );
             }
+            // Each isolated Cargo invocation rebuilds its frozen snapshot from scratch.
+            let max_secs = if profiles.sandbox.snapshot_backend() == Some("isolated_cargo") {
+                180
+            } else {
+                40
+            };
             ensure!(
-                (1..=40).contains(&item.timeout_secs.unwrap_or(15)),
-                "command timeout must be between 1 and 40 seconds"
+                (1..=max_secs).contains(&item.timeout_secs.unwrap_or(15)),
+                "command timeout must be between 1 and {max_secs} seconds"
             );
             ensure!(
                 item.args.len() <= 64

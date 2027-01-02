@@ -8,7 +8,7 @@ fn settings() -> Result<Value> {
                 "program":program,
                 "args":["test","--workspace","--frozen","--offline","--all-targets","--jobs","1"],
                 "snapshot":["Cargo.toml","Cargo.lock","src","math"],
-                "check_only":true,"timeout_secs":40
+                "check_only":true,"timeout_secs":180
             }}
         }}),
     )
@@ -75,6 +75,9 @@ async fn workspace_tests_read_only_selected_files_and_run_offline() -> Result<()
     let root = tempdir()?;
     let workspace = root.path().join("files");
     let local = Local::new(workspace.clone(), &settings()?)?;
+    let mut excessive = settings()?;
+    excessive["execution"]["commands"]["check"]["timeout_secs"] = json!(181);
+    assert!(Local::new(workspace.clone(), &excessive).is_err());
     setup(&workspace)?;
     let private = root.path().join("private");
     fs::write(&private, "private marker")?;

@@ -17,6 +17,8 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
+mod repo;
+
 pub fn router(rt: App, auth: String, ws_only: bool) -> Router {
     let mut api = Router::new().route("/v1/realtime", get(realtime::upgrade));
     if !ws_only {
@@ -25,6 +27,7 @@ pub fn router(rt: App, auth: String, ws_only: bool) -> Router {
                 "/health",
                 get(|| async { Json(json!({"ok":true,"status":"ok"})) }),
             )
+            .route("/v1/harness/worktree", get(repo::upgrade))
             .route("/v1/app-server", get(crate::app_server::upgrade))
             .route("/v1/chat/stream", post(stream))
             .route("/v1/interaction/stream", get(events))

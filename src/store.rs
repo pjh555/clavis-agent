@@ -61,6 +61,13 @@ impl Store {
                 "UPDATE ops SET state='unknown' WHERE state='dispatching'",
                 [],
             )?;
+            // A repo lease cannot survive loss of its client connection.
+            tx.execute(
+                "UPDATE tasks SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'interrupted' END
+                WHERE status IN ('paused','cancelling')
+                AND id IN (SELECT task FROM scheduled WHERE route='repo')",
+                [],
+            )?;
             goals::recover(tx, "", "restart")?;
             tx.execute(
                 "UPDATE goal_runs SET phase='approval_restart'
@@ -204,17 +211,20 @@ impl Store {
         })
     }
     pub fn cancel(&self, id: &str, status: &str) -> Result<bool> {
-        Ok(self.exec(
-            "UPDATE tasks SET status=?,checkpoint=NULL,approval=NULL,expiry=NULL
-             WHERE id=? AND status IN ('running','waiting_approval','paused')",
-            [status, id],
-        )? == 1)
+        Ok(self.stop(Some(id), None, status)? == 1)
     }
     pub fn revoke_session(&self, sid: &str) -> Result<usize> {
+        self.stop(None, Some(sid), "cancelled")
+    }
+    fn stop(&self, id: Option<&str>, sid: Option<&str>, status: &str) -> Result<usize> {
+        // Running CLI jobs still own their slot until the client finishes cleanup
+        // or the connection closes. Queued jobs have no local work to drain.
         self.exec(
-            "UPDATE tasks SET status='cancelled',checkpoint=NULL,approval=NULL,expiry=NULL
-             WHERE sid=? AND status IN ('running','waiting_approval','paused')",
-            [sid],
+            "UPDATE tasks SET status=CASE WHEN ?1='cancelled' AND status='running'
+                AND EXISTS(SELECT 1 FROM scheduled WHERE task=tasks.id AND route='repo')
+                THEN 'cancelling' ELSE ?1 END,checkpoint=NULL,approval=NULL,expiry=NULL
+             WHERE (id=?2 OR sid=?3) AND status IN ('running','waiting_approval','paused')",
+            params![status, id, sid],
         )
     }
     // Cooperative pause is separate from approval. The checkpoint contains

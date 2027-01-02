@@ -532,6 +532,15 @@ impl Runtime {
     async fn admit_jobs(self: &Arc<Self>, goals: &[Value]) -> Result<usize> {
         let mut admitted = 0;
         for goal in goals {
+            if goal["route"] == "repo" {
+                if matches!(
+                    self.threads.admit_repo(&self.db, text(goal, "task_id")),
+                    Ok(true)
+                ) {
+                    admitted += 1;
+                }
+                continue;
+            }
             let generation = goal["generation"].as_u64().context("missing generation")?;
             if background(
                 self.clone(),

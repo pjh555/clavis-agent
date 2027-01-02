@@ -197,3 +197,74 @@ async fn final_local_speech_can_schedule_only_with_host_scope() {
     let result = status(&f, &scheduled, "succeeded").await;
     assert_eq!(result["operations"].as_array().unwrap().len(), 1);
 }
+
+async fn worktree(f: &Fixture) -> Socket {
+    let mut req = format!("ws://127.0.0.1:{}/v1/harness/worktree", f.port)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("x-clavis-token", f.key.parse().unwrap());
+    connect_async(req).await.unwrap().0
+}
+
+#[tokio::test]
+async fn repository_leases_share_capacity_and_do_not_survive_disconnect_or_restart() {
+    let mut f = fixture(json!({})).await;
+    let mut first = worktree(&f).await;
+    let mut running = receive(&mut first).await;
+    if running["status"] == "queued" {
+        running = receive(&mut first).await;
+    }
+    assert_eq!(running["status"], "running");
+    let mut next = worktree(&f).await;
+    let queued = receive(&mut next).await;
+    assert_eq!(queued["status"], "queued");
+    let job = f
+        .send(
+            JOBS,
+            json!({"message":"列出文件","schedule":{"priority":9}}),
+        )
+        .await;
+    sleep(Duration::from_millis(1150)).await;
+    let list = f.get(JOBS).await;
+    let jobs = list["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs.iter().filter(|j| j["status"] == "queued").count(), 2);
+    let cancel = format!(
+        "/v1/harness/tasks/{}/interrupt",
+        running["task_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        f.send(&cancel, json!({"session_id":running["session_id"]}))
+            .await["ok"],
+        true
+    );
+    assert_eq!(receive(&mut first).await["status"], "cancelling");
+    sleep(Duration::from_millis(1150)).await;
+    let list = f.get(JOBS).await;
+    assert_eq!(
+        list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| j["status"] == "queued")
+            .count(),
+        2
+    );
+    first.send(Message::Text("cancelled".into())).await.unwrap();
+    assert_eq!(receive(&mut first).await["status"], "cancelled");
+    status(&f, &job, "succeeded").await;
+    assert_eq!(receive(&mut next).await["status"], "running");
+    drop(next);
+    status(&f, &queued, "interrupted").await;
+    let mut live = worktree(&f).await;
+    let live_id = receive(&mut live).await;
+    status(&f, &live_id, "running").await;
+    let mut waiting = worktree(&f).await;
+    let waiting_id = receive(&mut waiting).await;
+    assert_eq!(waiting_id["status"], "queued");
+    f.restart().await;
+    for job in [live_id, waiting_id] {
+        status(&f, &job, "interrupted").await;
+    }
+}

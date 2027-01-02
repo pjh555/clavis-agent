@@ -22,6 +22,8 @@ const _: () = {
 "#;
 const GOAL: &str = "修复 packs.rs 和 balance.rs 的两个计算错误。每箱 12 件，返回需要的完整箱数，支持全部 u32。抵扣后不能出现负余额。先调用 rust_check 获取 rustc 诊断，读取源文件。保持 checks.rs、函数接口和所有测试不变，用 preview_patch_set 预览，再用同一批 edits 和返回的 base 提交 apply_patch_set，重新执行 rust_check。汇报实际结果。";
 
+// The example only uses stdio, without a persistent repository session.
+#[allow(dead_code, unused_imports)]
 #[path = "../src/bin/clavis-repo/host.rs"]
 mod host;
 use host::{emit, host_model, receive, rustc};
@@ -89,7 +91,7 @@ async fn main() -> Result<()> {
             _ => bail!("unexpected approval request"),
         };
         emit(json!({"type":"approval.request","ticket":ticket,"action":action}))?;
-        let answer = tokio::task::spawn_blocking(receive).await??;
+        let answer = receive().await?;
         let approve = answer == json!({"approve":ticket});
         result = app.decide(task, ticket, approve, None).await?;
     }
