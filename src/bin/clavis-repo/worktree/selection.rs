@@ -25,7 +25,7 @@ fn resolve<'a>(options: &[Candidate<'a>], ids: &[usize]) -> Result<Vec<(&'a str,
 pub(super) async fn select<'a>(
     repo: &'a Repo,
     job: &'a Job,
-    app: &mut Session,
+    app: &mut Session<'_>,
     explore: bool,
 ) -> Result<Vec<(&'a str, Target)>> {
     let words: BTreeSet<_> = job

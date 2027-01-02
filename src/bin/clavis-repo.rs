@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
     if let Some(graph) = &workspace {
         graph.ready()?;
     }
-    let journal = session
+    let mut journal = session
         .map(|dir| worktree::Journal::open(&dir, &raw, &job.root))
         .transpose()?;
     let temp = tempfile::Builder::new()
@@ -83,12 +83,17 @@ async fn main() -> Result<()> {
     for dir in [&path, &root] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
+    use tokio::signal::unix::{SignalKind, signal};
     let mut checkout = if args[0] == "--worktree" {
         ensure!(
             job.worktree.is_some() && job.commit.is_some(),
             "worktree requires explicit plan and commit"
         );
-        Some(git::Checkout::create(&job, &repo, &root)?)
+        Some((
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+            git::Checkout::create(&job, &repo, &root)?,
+        ))
     } else {
         None
     };
@@ -112,8 +117,15 @@ async fn main() -> Result<()> {
         )
     };
     config["execution"] = json!({"enabled":true,"sandbox":job.sandbox,"commands":{(name):check}});
-    if let Some(branch) = checkout.as_mut() {
-        let result = worktree::run(&repo, &job, &path, &config, model, journal).await;
+    if let Some((interrupt, terminate, branch)) = checkout.as_mut() {
+        // Drop the active Harness turn before removing the checkout. Keep the
+        // journal locked until removal and source verification have finished.
+        let result = tokio::select! {
+            biased;
+            _ = interrupt.recv() => Err(anyhow::anyhow!("worktree interrupted")),
+            _ = terminate.recv() => Err(anyhow::anyhow!("worktree terminated")),
+            r = worktree::run(&repo, &job, &path, &config, model, journal.as_mut()) => r,
+        };
         branch.remove()?;
         repo.verify(&job)?;
         if result.is_err() {

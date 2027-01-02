@@ -6,8 +6,8 @@ mod journal;
 mod selection;
 use super::{Job, Repo, emit};
 use anyhow::{Context, Result, bail, ensure};
-use clavis_agent::Harness;
-use clavis_local::Local;
+use clavis_agent::{Harness, Progress};
+
 pub use journal::Journal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -90,11 +90,11 @@ fn append_evidence(task: &mut String, label: &str, text: &str, limit: usize) {
     }
 }
 
-struct Session {
+struct Session<'a> {
     app: Harness,
-    journal: Option<Journal>,
+    journal: Option<&'a mut Journal>,
 }
-impl Session {
+impl Session<'_> {
     async fn generate(&mut self, goal: &str, task: String) -> Result<String> {
         if let Some(j) = &mut self.journal
             && let Some(code) = j.replay(goal, &task)?
@@ -138,18 +138,60 @@ fn test_names(out: &Value) -> BTreeMap<String, usize> {
     tests
 }
 
-async fn check(local: &Local, stage: &str) -> Result<Value> {
-    let r = local
-        .call("check", "run_command", json!({"name":"cargo_test"}))
-        .await?;
-    ensure!(
-        r["truncated"] == false && r["exit_code"].is_i64(),
-        "missing or truncated test evidence"
-    );
-    emit(
-        json!({"type":"cargo","stage":stage,"verified":r["verified"],"passed":test_names(&r).values().sum::<usize>(),"exit_code":r["exit_code"]}),
-    )?;
-    Ok(r)
+const CHECKS: &str = "worktree-checks";
+
+impl Session<'_> {
+    // Only the host constructs this single action. Never approve a model proposal here.
+    async fn check(&self, stage: &str) -> Result<Value> {
+        let pending = self
+            .app
+            .run(json!({
+                "session_id":CHECKS, "name":"run_command","arguments":{"name":"cargo_test"},
+                "allowed_tools":["run_command"],"allowed_commands":["cargo_test"]
+            }))
+            .await?;
+        ensure!(
+            pending["status"] == "waiting_approval"
+                && pending["preview"]["tool"] == "run_command"
+                && pending["preview"]["arguments"] == json!({"name":"cargo_test"}),
+            "unexpected Cargo request: {}",
+            pending["status"]
+        );
+        let task = pending["task_id"].as_str().context("missing check task")?;
+        let ticket = pending["approval_id"]
+            .as_str()
+            .context("missing check approval")?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let events = async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, Progress::ToolStarted(_) | Progress::ToolFinished(..)) {
+                    let mut body = event.legacy();
+                    body["stage"] = json!(stage);
+                    emit(body)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (mut report, ()) =
+            tokio::try_join!(self.app.decide(task, ticket, true, Some(tx)), events)?;
+        let r = report["output"].take();
+        // A red test is useful evidence. A cancelled, timed-out or failed tool is not.
+        ensure!(
+            matches!(
+                report["status"].as_str(),
+                Some("succeeded" | "needs_verification")
+            ) && r["truncated"] == false
+                && r["exit_code"].is_i64()
+                && r["verified"].is_boolean(),
+            "missing or truncated test evidence: {} {}",
+            report["status"],
+            report["error"]
+        );
+        emit(
+            json!({"type":"cargo","task_id":task,"stage":stage,"verified":r["verified"],"passed":test_names(&r).values().sum::<usize>(),"exit_code":r["exit_code"]}),
+        )?;
+        Ok(r)
+    }
 }
 
 fn diagnostic(r: &Value) -> String {
@@ -225,8 +267,7 @@ pub fn accepted(r: &Value, expected: &BTreeMap<String, usize>) -> bool {
 /// A passing baseline is a counterexample to the proposed regression test.
 /// Only a failing, structurally checked test is frozen for implementation.
 async fn design_test(
-    app: &mut Session,
-    local: &Local,
+    app: &mut Session<'_>,
     goal: &str,
     path: &Path,
     plan: &Plan,
@@ -239,7 +280,7 @@ async fn design_test(
             Err(e) => format!("Invalid test structure: {e}"),
             Ok(()) => {
                 fs::write(path, &code)?;
-                let red = check(local, "red").await?;
+                let red = app.check("red").await?;
                 if red["verified"] == false && red["exit_code"] == 101 {
                     if !plan.select_functions
                         || red["stdout"]
@@ -282,7 +323,7 @@ pub async fn run(
     state: &Path,
     config: &Value,
     model: Option<std::sync::Arc<dyn clavis_agent::Model>>,
-    journal: Option<Journal>,
+    journal: Option<&mut Journal>,
 ) -> Result<Value> {
     let root = state.join("files");
     let plan = job.worktree.as_ref().context("missing worktree policy")?;
@@ -294,8 +335,26 @@ pub async fn run(
         !plan.explore || plan.select_functions,
         "explore requires select_functions"
     );
+    let runtime = journal.as_deref().map(Journal::runtime);
+    let harness = Harness::open_with_workspace(
+        runtime.as_deref().unwrap_or(state),
+        &root,
+        config.clone(),
+        vec![],
+        model,
+    )?;
+    // A ticket belongs to the old checkout, even if the new HEAD matches.
+    for pending in harness.pending()? {
+        if pending["session_id"] == CHECKS {
+            harness.cancel(
+                pending["task_id"]
+                    .as_str()
+                    .context("missing pending task")?,
+            )?;
+        }
+    }
     let mut app = Session {
-        app: Harness::open(state, config.clone(), vec![], model)?,
+        app: harness,
         journal,
     };
     let mut targets = if plan.select_functions {
@@ -335,8 +394,7 @@ pub async fn run(
     let test_path = root.join(&relative);
     fs::create_dir_all(test_path.parent().context("test directory")?)?;
     ensure!(!test_path.exists(), "acceptance file exists");
-    let local = Local::new(root.clone(), config)?;
-    let baseline = check(&local, "baseline").await?;
+    let baseline = app.check("baseline").await?;
     ensure!(
         baseline["verified"] == true,
         "baseline must be green: {}",
@@ -351,7 +409,7 @@ pub async fn run(
         "Project goal: {}\nReturn only the requested Rust source without markdown.",
         job.goal
     );
-    let (test, mut result) = design_test(&mut app, &local, &goal, &test_path, plan).await?;
+    let (test, mut result) = design_test(&mut app, &goal, &test_path, plan).await?;
     emit(json!({"type":"acceptance","source":test,"diagnostic":diagnostic(&result)}))?;
     let mut drafts = BTreeMap::<String, String>::new();
     for pass in 0..=plan.repairs {
@@ -417,7 +475,7 @@ pub async fn run(
             };
             fs::write(root.join(path), original.replacen(&target.anchor, &new, 1))?;
             drafts.insert(path.to_owned(), draft);
-            result = check(&local, path).await?;
+            result = app.check(path).await?;
             if result["verified"] != true {
                 emit(
                     json!({"type":"diagnostic","path":path,"pass":pass,"unchanged":new == target.anchor,"message":diagnostic(&result)}),

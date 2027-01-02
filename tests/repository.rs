@@ -391,6 +391,11 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
                 .spawn()
                 .unwrap()
         };
+        let runtime = session.path().join("state/runtime");
+        let history = || {
+            let app = clavis_agent::Harness::open(&runtime, json!({}), vec![], None).unwrap();
+            app.thread("worktree-checks").unwrap()["turns"].clone()
+        };
         if automatic {
             let mut interrupted = start();
             for reply in [r#"{"search":"answer"}"#, r#"{"read":0}"#, "[0,0]", "[0]"] {
@@ -404,6 +409,41 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
             let out = interrupted.wait_with_output().unwrap();
             assert!(!out.status.success());
             assert!(String::from_utf8(out.stdout).unwrap().contains("edit_plan"));
+            let first = history();
+            assert_eq!(first[0]["items"][0]["status"], "succeeded");
+
+            // Interrupt a resumed run while stdin remains open at the next inference.
+            let mut child = start();
+            let out = BufReader::new(child.stdout.take().unwrap());
+            let mut host = Session { child, out };
+            assert_eq!(host.event("session")["turns"], 4);
+            for step in 0..4 {
+                host.event("replayed");
+                if step < 3 {
+                    host.event("exploration");
+                }
+            }
+            host.event("edit_plan");
+            let start = host.event("tool.start");
+            let end = host.event("tool.result");
+            assert_eq!(start["item_id"], end["item_id"]);
+            assert_eq!(host.event("cargo")["task_id"], start["task_id"]);
+            host.event("model.request");
+            assert!(
+                Command::new("/bin/kill")
+                    .arg("-TERM")
+                    .arg(host.child.id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            host.event("rolled_back");
+            host.finish(Some("worktree terminated"));
+            let resumed = history();
+            assert_eq!(resumed[0], first[0]);
+            assert_eq!(resumed[1]["items"][0]["id"], start["item_id"]);
+            assert_ne!(resumed[0]["id"], resumed[1]["id"]);
+            assert_eq!(git(root, &["worktree", "list"]).lines().count(), 1);
         }
         let mut child = start();
         for code in [
@@ -433,6 +473,25 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
         if automatic {
             assert_eq!(stdout.matches("replayed").count(), 4);
             assert!(stdout.contains("must compile and fail at runtime"));
+            let turns = history();
+            let states: Vec<_> = turns
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["items"][0]["status"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    "succeeded",
+                    "succeeded",
+                    "succeeded",
+                    "unverified",
+                    "unverified",
+                    "unverified",
+                    "succeeded"
+                ]
+            );
         }
         let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
         assert_eq!(

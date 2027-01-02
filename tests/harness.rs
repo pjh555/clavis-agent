@@ -546,3 +546,30 @@ async fn planner_finds_skill_and_reads_approved_template_after_restart() -> Resu
     assert_eq!(done["plan"]["steps"].as_array().unwrap().len(), 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn replacing_private_checkout_invalidates_the_old_write_ticket() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("journal");
+    let first = tmp.path().join("first");
+    let next = tmp.path().join("next");
+    let open =
+        |root: &std::path::Path| Harness::open_with_workspace(&state, root, config(), vec![], None);
+    assert!(open(&state).is_err());
+    let app = open(&first)?;
+    assert!(open(&next).is_err());
+    let pending = app
+        .run(json!({"session_id":"project","name":"write_file",
+        "arguments":{"path":"draft","content":"old"}}))
+        .await?;
+    let task = pending["task_id"].as_str().unwrap();
+    let approval = pending["approval_id"].as_str().unwrap();
+    drop(app);
+    let app = open(&next)?;
+    let fresh = app.decide(task, approval, true, None).await?;
+    assert_eq!(fresh["status"], "waiting_approval");
+    assert_ne!(fresh["approval_id"], approval);
+    assert!(app.task(task)?["operations"].as_array().unwrap().is_empty());
+    assert!(!first.join("draft").exists() && !next.join("draft").exists());
+    Ok(())
+}

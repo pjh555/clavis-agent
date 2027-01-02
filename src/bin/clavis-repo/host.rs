@@ -28,7 +28,13 @@ pub fn receive() -> Result<Value> {
 
 pub async fn host_model(req: ModelRequest) -> Result<Value> {
     emit(json!({"type":"model.request","messages":req.messages,"tools":req.functions}))?;
-    let response = tokio::task::spawn_blocking(receive).await??;
+    // A blocked stdin read must not pin Tokio shutdown after a worktree
+    // interrupt. This CLI exits after cancellation and never reuses stdin.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(receive());
+    })?;
+    let response = rx.await??;
     ensure!(
         response["role"] == "assistant",
         "expected one assistant message"

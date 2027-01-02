@@ -68,6 +68,9 @@ impl Journal {
         self.lock.sync_all()?;
         Ok(())
     }
+    pub(super) fn runtime(&self) -> PathBuf {
+        self.dir.join("runtime")
+    }
     fn path(&self) -> PathBuf {
         self.dir.join(format!("turn-{}.json", self.next))
     }

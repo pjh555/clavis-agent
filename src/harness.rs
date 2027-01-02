@@ -140,7 +140,19 @@ impl Harness {
         model: Option<Arc<dyn Model>>,
     ) -> Result<Self> {
         let state = state.as_ref();
-        for dir in [state.to_owned(), state.join("files")] {
+        Self::open_with_workspace(state, &state.join("files"), config, tools, model)
+    }
+
+    /// Keep the operation journal across disposable private checkouts.
+    /// The host owns both paths and must pin them for the life of this instance.
+    pub fn open_with_workspace(
+        state: &Path,
+        root: &Path,
+        config: Value,
+        tools: Vec<NativeTool>,
+        model: Option<Arc<dyn Model>>,
+    ) -> Result<Self> {
+        for dir in [state, root] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -153,14 +165,14 @@ impl Harness {
         }
         ensure!(
             text(&config, "workspace").is_empty(),
-            "embedded mode uses STATE/files"
+            "embedded workspace is selected by the host"
+        );
+        ensure!(
+            !state.canonicalize()?.starts_with(root.canonicalize()?),
+            "state inside workspace"
         );
         Ok(Self(Runtime::with_tools(
-            config,
-            state,
-            &state.join("files"),
-            tools,
-            model,
+            config, state, root, tools, model,
         )?))
     }
     /// Accept a chat message, an explicit plan, or a named tool invocation.

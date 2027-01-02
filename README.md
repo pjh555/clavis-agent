@@ -1,6 +1,10 @@
-# Clavis Agent Harness 0.26.0
+# Clavis Agent Harness 0.27.0
 
 一个可嵌入的 Rust Agent 运行时，面向工具调用、目标规划和实时语音协作。宿主可直接链接 `clavis_agent`，也可以启动本地守护进程，通过 HTTP、SSE、App Server 或全双工 WebSocket 调用同一套执行逻辑。运行时不依赖窗口、屏幕、键鼠或 UI 树。
+
+## 0.27 工程检查与会话恢复
+
+工作树模式的模型请求和 Cargo 检查共用一个 Harness。继续使用 `clavis-repo --session DIR --worktree CONFIG.json JOB.json`。检查的任务与操作记录保存在 `DIR/runtime`，恢复时重新执行验收。详见[运行、中断与恢复](docs/Clavis-Harness-0.27.0.zh-CN.md)。
 
 ## 0.26 工程会话与工具调度
 
