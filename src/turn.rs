@@ -11,7 +11,7 @@ use crate::{
     workflow::{self, Limits, StepState},
 };
 use anyhow::{Result, ensure};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -222,7 +222,14 @@ impl Runtime {
         // Stop at the first dependent step or policy barrier. Never dispatch a
         // later action across a write, a pending approval, or an unknown tool.
         let mut group = Vec::<Action>::new();
-        for a in w.actions.iter().take(limits.parallel_reads) {
+        // Stay inside the original checkpoint and steering boundaries.
+        let window = if w.durable.is_some() || w.workflow.as_ref().is_some_and(|f| f.call.is_some())
+        {
+            limits.parallel_reads
+        } else {
+            w.actions.len()
+        };
+        for a in w.actions.iter().take(window) {
             if approved
                 || !self.parallel_safe(w, a)?
                 || group
@@ -249,12 +256,20 @@ impl Runtime {
         let accept = w.workflow.as_ref().is_some_and(|f| f.call.is_some())
             && (approved || self.can_run_now(w, &group[0])?);
         let mut input = accept.then(|| self.threads.open_input(&w.session));
-        let outcomes = join_all(
+        let work = &*w;
+        let mut outcomes = stream::iter(
             group
                 .iter()
-                .map(|a| self.dispatch_tool(w, a, approved, feed)),
+                .enumerate()
+                .map(|(index, a)| async move {
+                    (index, self.dispatch_tool(work, a, approved, feed).await)
+                })
+                .collect::<Vec<_>>(),
         )
+        .buffer_unordered(limits.parallel_reads)
+        .collect::<Vec<_>>()
         .await;
+        outcomes.sort_unstable_by_key(|(index, _)| *index);
         let mut amendments = Vec::new();
         if let Some(rx) = input.as_mut() {
             self.threads.close_input(&w.session);
@@ -265,7 +280,7 @@ impl Runtime {
         let mut retry = false;
         let mut terminal = None;
         let mut first_error = None;
-        for (a, outcome) in group.iter().zip(outcomes) {
+        for (a, (_, outcome)) in group.iter().zip(outcomes) {
             if let Ok(None) = outcome {
                 if !amendments.is_empty() {
                     let flow = w.workflow.as_mut().unwrap();

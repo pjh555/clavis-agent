@@ -1,11 +1,14 @@
 //! Bounded red/green loop. The model supplies Rust only. Paths, test runner,
 //! acceptance gate, and rollback belong to the trusted repository host.
+#[path = "worktree/journal.rs"]
+mod journal;
 #[path = "worktree/selection.rs"]
 mod selection;
 use super::{Job, Repo, emit};
 use anyhow::{Context, Result, bail, ensure};
 use clavis_agent::Harness;
 use clavis_local::Local;
+pub use journal::Journal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -19,6 +22,8 @@ pub struct Plan {
     repairs: u8,
     #[serde(default)]
     select_functions: bool,
+    #[serde(default)]
+    explore: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -85,24 +90,39 @@ fn append_evidence(task: &mut String, label: &str, text: &str, limit: usize) {
     }
 }
 
-async fn generate(app: &Harness, goal: &str, task: String) -> Result<String> {
-    let answer = app
-        .subagents(json!({"goal":goal,"subagents":[{"task":task}]}))
-        .await?;
-    ensure!(answer["status"] == "succeeded", "code inference failed");
-    let raw = answer["results"][0]["reply"]
-        .as_str()
-        .context("model did not supply source")?
-        .trim();
-    let code = raw
-        .strip_prefix("```rust")
-        .or_else(|| raw.strip_prefix("```json"))
-        .or_else(|| raw.strip_prefix("```"))
-        .and_then(|v| v.strip_suffix("```"))
-        .unwrap_or(raw)
-        .trim();
-    ensure!(!code.is_empty() && code.len() <= 8192, "invalid code size");
-    Ok(code.to_owned())
+struct Session {
+    app: Harness,
+    journal: Option<Journal>,
+}
+impl Session {
+    async fn generate(&mut self, goal: &str, task: String) -> Result<String> {
+        if let Some(j) = &mut self.journal
+            && let Some(code) = j.replay(goal, &task)?
+        {
+            return Ok(code);
+        }
+        let app = &self.app;
+        let answer = app
+            .subagents(json!({"goal":goal,"subagents":[{"task":task}]}))
+            .await?;
+        ensure!(answer["status"] == "succeeded", "code inference failed");
+        let raw = answer["results"][0]["reply"]
+            .as_str()
+            .context("model did not supply source")?
+            .trim();
+        let code = raw
+            .strip_prefix("```rust")
+            .or_else(|| raw.strip_prefix("```json"))
+            .or_else(|| raw.strip_prefix("```"))
+            .and_then(|v| v.strip_suffix("```"))
+            .unwrap_or(raw)
+            .trim();
+        ensure!(!code.is_empty() && code.len() <= 8192, "invalid code size");
+        if let Some(j) = &mut self.journal {
+            j.save(goal, &task, code)?;
+        }
+        Ok(code.to_owned())
+    }
 }
 
 fn test_names(out: &Value) -> BTreeMap<String, usize> {
@@ -140,7 +160,16 @@ fn diagnostic(r: &Value) -> String {
     } else {
         err.find("error").map_or(err, |i| &err[i..])
     };
-    context.chars().take(1600).collect()
+    // Rust test panic headers include a per-run thread ID. Do not let this
+    // incidental value invalidate a resumed prompt.
+    let mut text: String = context.chars().take(1600).collect();
+    if let Some(end) = text.find(") panicked at ")
+        && let Some(start) = text[..end].rfind(" (")
+        && text[start + 2..end].parse::<u64>().is_ok()
+    {
+        text.replace_range(start..=end, "");
+    }
+    text
 }
 
 fn valid_test(code: &str) -> Result<()> {
@@ -165,6 +194,9 @@ fn valid_test(code: &str) -> Result<()> {
                         .any(|name| call.mac.path.is_ident(name))
                 });
             }
+            syn::Item::Mod(_) => bail!(
+                "Remove the entire mod tests wrapper and #[cfg(test)]. Put imports and #[test] fn clavis_acceptance at file scope. No modules."
+            ),
             _ => bail!("unexpected generated test item"),
         }
     }
@@ -185,7 +217,7 @@ pub fn accepted(r: &Value, expected: &BTreeMap<String, usize>) -> bool {
 /// A passing baseline is a counterexample to the proposed regression test.
 /// Only a failing, structurally checked test is frozen for implementation.
 async fn design_test(
-    app: &Harness,
+    app: &mut Session,
     local: &Local,
     goal: &str,
     path: &Path,
@@ -194,7 +226,7 @@ async fn design_test(
     const REQUEST: &str = "Write one Rust integration test for the public API. Use imports and exactly #[test] fn clavis_acceptance() with direct assert! or assert_eq! statements for success and edge cases. No implementation.";
     let mut prompt = REQUEST.to_owned();
     for attempt in 0..=plan.repairs {
-        let code = generate(app, goal, prompt).await?;
+        let code = app.generate(goal, prompt).await?;
         let reason = match valid_test(&code) {
             Err(e) => format!("Invalid test structure: {e}"),
             Ok(()) => {
@@ -242,6 +274,7 @@ pub async fn run(
     state: &Path,
     config: &Value,
     model: Option<std::sync::Arc<dyn clavis_agent::Model>>,
+    journal: Option<Journal>,
 ) -> Result<Value> {
     let root = state.join("files");
     let plan = job.worktree.as_ref().context("missing worktree policy")?;
@@ -249,13 +282,20 @@ pub async fn run(
         plan.targets.keys().all(|p| job.editable.contains(p)) && plan.repairs <= 3,
         "invalid worktree scope"
     );
-    let app = Harness::open(state, config.clone(), vec![], model)?;
+    ensure!(
+        !plan.explore || plan.select_functions,
+        "explore requires select_functions"
+    );
+    let mut app = Session {
+        app: Harness::open(state, config.clone(), vec![], model)?,
+        journal,
+    };
     let mut targets = if plan.select_functions {
         ensure!(
             plan.targets.is_empty(),
             "cannot combine selection and explicit anchors"
         );
-        selection::select(repo, job, &app).await?
+        selection::select(repo, job, &mut app, plan.explore).await?
     } else {
         let mut fixed = Vec::new();
         for path in &job.editable {
@@ -303,7 +343,7 @@ pub async fn run(
         "Project goal: {}\nReturn only the requested Rust source without markdown.",
         job.goal
     );
-    let (test, mut result) = design_test(&app, &local, &goal, &test_path, plan).await?;
+    let (test, mut result) = design_test(&mut app, &local, &goal, &test_path, plan).await?;
     emit(json!({"type":"acceptance","source":test,"diagnostic":diagnostic(&result)}))?;
     let mut drafts = BTreeMap::<String, String>::new();
     for pass in 0..=plan.repairs {
@@ -354,9 +394,14 @@ pub async fn run(
             for (other, code) in drafts.iter().filter(|(p, _)| p.as_str() != path) {
                 append_evidence(&mut task, other, code, 768);
             }
-            let draft = generate(&app, &goal, task).await?;
+            let draft = app.generate(&goal, task).await?;
             let new = if target.replace {
-                draft.clone()
+                let prefix = original[..offset].rsplit('\n').next().unwrap_or_default();
+                if prefix.trim().is_empty() && !prefix.is_empty() {
+                    draft.replace('\n', &format!("\n{prefix}"))
+                } else {
+                    draft.clone()
+                }
             } else if target.anchor.trim_end().ends_with('{') {
                 format!("{}\n    {}\n", target.anchor, draft.replace('\n', "\n    "))
             } else {

@@ -21,7 +21,16 @@ use workspace::Workspace;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let session = if args.first().is_some_and(|a| a == "--session") {
+        ensure!(
+            args.get(2).is_some_and(|a| a == "--worktree"),
+            "session requires DIR --worktree"
+        );
+        Some(args.drain(..2).next_back().unwrap())
+    } else {
+        None
+    };
     let mut config = json!({"harness":{"max_replans":4,"max_rounds":24,"timeout_secs":600},
         "skills":{"enabled":false},"permissions":{"files_read":true,"files_write":true,"commands":true}});
     let (manifest, model): (_, Option<Arc<dyn Model>>) = match args.as_slice() {
@@ -42,10 +51,11 @@ async fn main() -> Result<()> {
             (path, None)
         }
         _ => bail!(
-            "usage: clavis-repo (--inspect | --stdio | --provider CONFIG.json | --worktree CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON | --rename JOB.json JSON"
+            "usage: clavis-repo [--session DIR] (--inspect | --stdio | --provider CONFIG.json | --worktree CONFIG.json) JOB.json | --index ROOT | --query ROOT JSON | --semantic ROOT JSON | --rename JOB.json JSON"
         ),
     };
-    let mut job: Job = serde_json::from_slice(&fs::read(manifest)?)?;
+    let raw = fs::read(manifest)?;
+    let mut job: Job = serde_json::from_slice(&raw)?;
     let repo = Repo::open(&mut job)?;
     let workspace = job
         .cargo()
@@ -59,6 +69,9 @@ async fn main() -> Result<()> {
     if let Some(graph) = &workspace {
         graph.ready()?;
     }
+    let journal = session
+        .map(|dir| worktree::Journal::open(&dir, &raw, &job.root))
+        .transpose()?;
     let temp = tempfile::Builder::new()
         .prefix("clavis-repo-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -100,7 +113,7 @@ async fn main() -> Result<()> {
     };
     config["execution"] = json!({"enabled":true,"sandbox":job.sandbox,"commands":{(name):check}});
     if let Some(branch) = checkout.as_mut() {
-        let result = worktree::run(&repo, &job, &path, &config, model).await;
+        let result = worktree::run(&repo, &job, &path, &config, model, journal).await;
         branch.remove()?;
         repo.verify(&job)?;
         if result.is_err() {

@@ -72,16 +72,22 @@ impl Runtime {
             let skills = (tool.spec.permission == "skills").then(|| self.skills.snapshot());
             (op, skills)
         };
+        let running = self.threads.register_tool(w, &op);
         if let Some(permit) = start {
             permit.send(Progress::ToolStarted(ToolItem::new(&w.task, &op, a)));
         }
-        let mut result = timeout(
-            Duration::from_secs(45),
-            tool.invoke(self, w, a, &op, resources.clone(), skills.as_deref()),
-        )
-        .await
-        .context("tool timeout, check current state before retrying")
-        .and_then(|v| v);
+        let outcome = tokio::select! {
+            biased;
+            _ = running.stop.cancelled()=>None,
+            r=timeout(Duration::from_secs(45),
+                tool.invoke(self,w,a,&op,resources.clone(),skills.as_deref()))=>Some(r)
+        };
+        drop(running);
+        let cancelled = outcome.is_none();
+        let mut result = outcome
+            .context("tool cancelled")
+            .and_then(|r| r.context("tool timeout, check current state before retrying"))
+            .and_then(|v| v);
         let state = match &result {
             Ok(v) if a.name == "apply_patch_set" && v["status"] == "uncertain" => "unknown",
             Ok(v) if v["ok"] != false => {
@@ -92,6 +98,7 @@ impl Runtime {
                 }
             }
             _ if tool.spec.risk == Risk::Write => "unknown",
+            _ if cancelled => "cancelled",
             _ => "failed",
         };
         // Versions are internal evidence. Keep the public tool output stable.

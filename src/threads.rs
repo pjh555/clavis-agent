@@ -35,6 +35,7 @@ struct Handle {
 }
 #[derive(Default)]
 pub struct ThreadManager {
+    tools: Mutex<HashMap<String, RunningTool>>,
     slots: usize,
     active: Mutex<HashMap<String, Handle>>,
 }
@@ -49,7 +50,51 @@ pub struct Turn<'a> {
     pub settled: bool,
 }
 
+struct RunningTool {
+    session: String,
+    task: String,
+    stop: CancellationToken,
+}
+pub(crate) struct ToolGuard<'a> {
+    owner: &'a ThreadManager,
+    op: &'a str,
+    pub stop: CancellationToken,
+}
+impl Drop for ToolGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.tools.lock().unwrap().remove(self.op);
+    }
+}
+
 impl ThreadManager {
+    pub(crate) fn register_tool<'a>(&'a self, w: &Work, op: &'a str) -> ToolGuard<'a> {
+        let stop = CancellationToken::new();
+        self.tools.lock().unwrap().insert(
+            op.into(),
+            RunningTool {
+                session: w.session.clone(),
+                task: w.task.clone(),
+                stop: stop.clone(),
+            },
+        );
+        ToolGuard {
+            owner: self,
+            op,
+            stop,
+        }
+    }
+    pub fn cancel_tool(&self, session: &str, task: &str, op: &str) -> bool {
+        let tools = self.tools.lock().unwrap();
+        let Some(tool) = tools.get(op) else {
+            return false;
+        };
+        if tool.session != session || tool.task != task || tool.stop.is_cancelled() {
+            return false;
+        }
+        tool.stop.cancel();
+        true
+    }
+
     pub(crate) fn with_slots(slots: usize) -> Self {
         Self {
             slots,

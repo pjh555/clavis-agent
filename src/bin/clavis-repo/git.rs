@@ -26,6 +26,7 @@ pub struct Job {
     pub inputs: Vec<String>,
     #[serde(default)]
     pub discover_rust: bool,
+    pub cargo_scope: Option<String>,
     pub commit: Option<String>,
     pub vendor_dir: Option<PathBuf>,
     pub editable: Vec<String>,
@@ -76,6 +77,7 @@ impl Job {
         } else {
             ensure!(
                 !self.discover_rust
+                    && self.cargo_scope.is_none()
                     && self.vendor_dir.is_none()
                     && matches!(self.sandbox.as_str(), "landlock_rustc" | "seccomp_rustc"),
                 "choose an explicit sandbox; discovery and vendor_dir require isolated_cargo"
@@ -333,7 +335,22 @@ impl Repo {
         let tree = git(root, &["ls-tree", "-r", "-l", "-z", &head])?;
         let records = rows(&tree);
         if job.cargo() {
+            if let Some(scope) = &job.cargo_scope {
+                ensure!(
+                    job.discover_rust
+                        && job.worktree.is_some()
+                        && !scope.is_empty()
+                        && records.contains_key(format!("{scope}/Cargo.toml").as_str()),
+                    "scope requires a tracked package and worktree discovery"
+                );
+            }
             let rust_paths = records.keys().copied().filter(|path| {
+                if let Some(scope) = &job.cargo_scope
+                    && !matches!(*path, "Cargo.toml" | "Cargo.lock")
+                    && !Path::new(path).starts_with(scope)
+                {
+                    return false;
+                }
                 (path.ends_with(".rs")
                     || *path == "Cargo.lock"
                     || path.rsplit('/').next() == Some("Cargo.toml"))

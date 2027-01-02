@@ -41,7 +41,7 @@ async fn independent_reads_overlap_and_join_in_stable_dependency_order() -> Resu
     let gate = Arc::new(Barrier::new(2));
     let count = Arc::new(AtomicUsize::new(0));
     let mut tools = vec![];
-    for name in ["alpha", "beta", "finish"] {
+    for name in ["alpha", "beta", "gamma", "finish"] {
         let gate = gate.clone();
         let calls = count.clone();
         tools.push(NativeTool::new(
@@ -55,8 +55,8 @@ async fn independent_reads_overlap_and_join_in_stable_dependency_order() -> Resu
                 async move {
                     assert!(!inv.operation_id.is_empty());
                     if name == "finish" {
-                        assert_eq!(calls.load(Ordering::SeqCst), 2);
-                    } else {
+                        assert_eq!(calls.load(Ordering::SeqCst), 3);
+                    } else if name != "beta" {
                         gate.wait().await;
                         if name == "alpha" {
                             tokio::task::yield_now().await;
@@ -68,18 +68,21 @@ async fn independent_reads_overlap_and_join_in_stable_dependency_order() -> Resu
             },
         )?);
     }
-    let app = Harness::open(state.path().join("state"), config(), tools, None)?;
+    // Alpha waits for gamma. Beta must free a slot without waiting for alpha.
+    let mut cfg = config();
+    cfg["harness"] = json!({"parallel_reads":2});
+    let app = Harness::open(state.path().join("state"), cfg, tools, None)?;
     let query = json!({"plan":{"steps":[
-        {"id":"c","tool":"finish","depends_on":["a","b"]},
+        {"id":"c","tool":"finish","depends_on":["a","b","g"]},
         {"id":"a","tool":"alpha","expect":{"/source":"alpha"}},
-        {"id":"b","tool":"beta"}
+        {"id":"b","tool":"beta"},{"id":"g","tool":"gamma"}
     ]}});
     let result = timeout(Duration::from_secs(3), app.run(query)).await??;
     assert_eq!(
         result["outputs"],
-        json!([{"source":"alpha"},{"source":"beta"},{"source":"finish"}])
+        json!([{"source":"alpha"},{"source":"beta"},{"source":"gamma"},{"source":"finish"}])
     );
-    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
     assert!(
         result["plan"]["steps"]
             .as_array()

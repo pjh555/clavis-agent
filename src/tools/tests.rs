@@ -350,6 +350,37 @@ async fn native_cancellation_drops_the_inflight_future_and_unlocks_resources() -
         assert!(poll!(pin!(writer())).is_pending());
     }
     assert_eq!(std::sync::Arc::strong_count(&alive), 2);
+    let mut first = pin!(rt.dispatch_tool(&w, &a, false, &feed));
+    let mut second = pin!(rt.dispatch_tool(&w, &a, false, &feed));
+    assert!(poll!(first.as_mut()).is_pending());
+    assert!(poll!(second.as_mut()).is_pending());
+    let op = rx.try_recv()?.legacy()["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = rx.try_recv()?.legacy()["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!rt.threads.cancel_tool("wrong", &w.task, &op));
+    assert!(!rt.threads.cancel_tool(&w.session, "wrong", &op));
+    assert!(rt.threads.cancel_tool(&w.session, &w.task, &op));
+    assert!(!rt.threads.cancel_tool(&w.session, &w.task, &op));
+    assert_eq!(first.await.unwrap_err().to_string(), "tool cancelled");
+    assert_eq!(rx.try_recv()?.legacy()["status"], "cancelled");
+    assert!(poll!(second.as_mut()).is_pending());
+    assert!(poll!(pin!(writer())).is_pending());
+    assert!(rt.threads.cancel_tool(&w.session, &w.task, &other));
+    assert!(second.await.is_err());
+    assert_eq!(
+        rt.db
+            .ops(&w.task)?
+            .iter()
+            .filter(|op| op["state"] == "cancelled")
+            .count(),
+        2
+    );
+    assert_eq!(std::sync::Arc::strong_count(&alive), 2);
     assert!(poll!(pin!(writer())).is_ready());
     Ok(())
 }

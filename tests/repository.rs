@@ -372,26 +372,40 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
         let automatic = final_value.starts_with("pub");
         if automatic {
             job["editable"] = json!(["src/other.rs", "src/lib.rs"]);
-            job["worktree"] = json!({"repairs":1,"select_functions":true});
+            job["worktree"] = json!({"repairs":1,"select_functions":true,"explore":true});
         }
         fs::write(root.join("job.json"), job.to_string()).unwrap();
         let status = git(root, &["status", "--porcelain"]);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_clavis-repo"))
-            .args(["--worktree", "-"])
-            .arg(root.join("job.json"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let session = tempdir().unwrap();
+        let start = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_clavis-repo"));
+            if automatic {
+                command.arg("--session").arg(session.path().join("state"));
+            }
+            command
+                .args(["--worktree", "-"])
+                .arg(root.join("job.json"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
         if automatic {
-            writeln!(
-                child.stdin.as_mut().unwrap(),
-                "{}",
-                json!({"role":"assistant","content":"[0]"})
-            )
-            .unwrap();
+            let mut interrupted = start();
+            for reply in [r#"{"search":"answer"}"#, r#"{"read":0}"#, "[0,0]", "[0]"] {
+                writeln!(
+                    interrupted.stdin.as_mut().unwrap(),
+                    "{}",
+                    json!({"role":"assistant","content":reply})
+                )
+                .unwrap();
+            }
+            let out = interrupted.wait_with_output().unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8(out.stdout).unwrap().contains("edit_plan"));
         }
+        let mut child = start();
         for code in [
             if automatic {
                 "#[test] fn clavis_acceptance(){assert_eq!(demo::missing(),42);}"
@@ -417,6 +431,7 @@ fn worktree_repairs_and_exhaustion_preserve_user_checkout() {
             String::from_utf8_lossy(&out.stderr)
         );
         if automatic {
+            assert_eq!(stdout.matches("replayed").count(), 4);
             assert!(stdout.contains("must compile and fail at runtime"));
         }
         let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();

@@ -389,6 +389,11 @@ async fn request(rt: &App, m: &str, path: &str, q: &Value, b: &Value) -> Result<
                     )?;
                     Ok(json!({"ok":true,"task_id":task}))
                 }
+                ("POST", ["v1", "harness", "tasks", task, "tools", item, "cancel"]) => {
+                    let sid = text(b, "session_id");
+                    ensure!(valid_key(sid), "session_id required");
+                    Ok(json!({"ok":rt.threads.cancel_tool(sid,task,item)}))
+                }
                 ("POST", ["v1", "harness", "tasks", task, "interrupt"]) => {
                     let sid = text(b, "session_id");
                     ensure!(valid_key(sid), "session_id required");

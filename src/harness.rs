@@ -286,6 +286,11 @@ impl Harness {
     pub fn cancel(&self, task: &str) -> Result<bool> {
         self.0.cancel(task)
     }
+    /// Request cancellation of a started operation. In-flight writes may have taken effect.
+    pub fn cancel_tool(&self, session: &str, task: &str, item: &str) -> bool {
+        self.0.threads.cancel_tool(session, task, item)
+    }
+
     pub fn steer(&self, session: &str, task: &str, input: &str) -> Result<()> {
         self.0
             .threads
