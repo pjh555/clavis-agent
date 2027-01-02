@@ -31,6 +31,35 @@ pub(crate) fn remember(rt: &App, team: &str, b: &Value) -> Result<Value> {
     );
     let mut request = json!({"agent_id":owner,"key":key,"value":reply,"source":source,"expected_version":"absent"});
     match text(b, "action") {
+        "distill" => {
+            ensure!(!graph.learn_fields.is_empty(), "learning not enabled");
+            let review = &result["attempts"]
+                .as_array()
+                .and_then(|a| a.last())
+                .context("missing review")?["review"];
+            ensure!(
+                review["decision"] == "accept"
+                    && matches!(text(review, "backend"), "contract" | "dedicated"),
+                "independent acceptance required"
+            );
+            let value: Value = serde_json::from_str(reply)?;
+            let mut lesson = json!({});
+            for field in &graph.learn_fields {
+                let v = &value[field];
+                ensure!(
+                    v.is_boolean()
+                        || v.is_number()
+                        || v.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512),
+                    "invalid lesson field"
+                );
+                lesson[field] = v.clone();
+            }
+            request["value"] = json!(lesson.to_string());
+            request["namespace"] = json!("knowledge");
+            request["kind"] = json!("team_lesson");
+            request["pinned"] = json!(true);
+        }
         "archive" => {
             request["namespace"] = json!("team_episodes");
             request["ttl_days"] = json!(30);
@@ -48,7 +77,7 @@ pub(crate) fn remember(rt: &App, team: &str, b: &Value) -> Result<Value> {
             request["kind"] = json!("team_lesson");
             request["pinned"] = json!(true);
         }
-        _ => anyhow::bail!("expected archive or promote"),
+        _ => anyhow::bail!("expected archive, promote or distill"),
     }
     rt.memory_request("write", &request)
 }

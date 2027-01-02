@@ -221,6 +221,19 @@ impl Models {
         Ok(Self { client, providers })
     }
 
+    /// Compare all configured model identifiers, including fallback providers.
+    /// The host cannot infer which weights a remote alias serves.
+    pub fn distinct_from(&self, other: &Self) -> bool {
+        !self.providers.is_empty()
+            && !other.providers.is_empty()
+            && self.providers.iter().all(|a| {
+                other
+                    .providers
+                    .iter()
+                    .all(|b| a.settings.model != b.settings.model)
+            })
+    }
+
     /// No hostnames, API keys, raw errors or prompts.
     pub fn status(&self) -> Value {
         let providers: Vec<_> = self

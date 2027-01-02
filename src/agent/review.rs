@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     criteria: String,
+    #[serde(default)]
+    contract_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,13 +76,31 @@ async fn judge(rt: &App, input: Value) -> Result<Value> {
 }
 
 impl Policy {
+    pub(super) fn independent(&self, rt: &App) -> bool {
+        self.contract_only || rt.reviewer.is_some()
+    }
+
     pub(super) fn read(rt: &App, parent: &Scope, request: &Value, v: &Value) -> Result<Self> {
         ensure!(
             v.get("alternate").is_none_or(Value::is_object)
                 && v["alternate"].get("agent_id").is_none_or(Value::is_string),
             "invalid alternate"
         );
-        let policy: Self = serde_json::from_value(v.clone())?;
+        let mut policy: Self = serde_json::from_value(v.clone())?;
+        ensure!(
+            v.get("expected_json").is_none_or(|n| !n.is_null()),
+            "null contract"
+        );
+        if policy.contract_only {
+            ensure!(
+                policy.expected_json.is_some(),
+                "contract_only needs expected_json"
+            );
+            policy.alternate.get_or_insert_with(|| Alternate {
+                task: "Recompute independently. Return only the required JSON.".into(),
+                agent_id: None,
+            });
+        }
         policy.validate(rt, parent, request)?;
         Ok(policy)
     }
@@ -95,6 +115,10 @@ impl Policy {
                 .as_ref()
                 .is_none_or(|v| v.to_string().len() <= 4096 && request["discussion_only"] == true),
             "expected_json needs a discussion and <=4096 bytes"
+        );
+        ensure!(
+            !self.contract_only || self.expected_json.is_some(),
+            "missing contract"
         );
         let paths: Option<Vec<String>> = request
             .get("allowed_write_paths")
@@ -204,6 +228,8 @@ impl Policy {
                         });
                         verdict = if mismatch {
                             json!({"decision":"retry","reason":"Result did not match the host JSON contract. Recompute from the original evidence and return only JSON.","diagnosis":"output_mismatch","backend":"contract"})
+                        } else if self.contract_only {
+                            json!({"decision":"accept","reason":"Exact JSON match","backend":"contract"})
                         } else {
                             judge(rt, input)
                                 .await

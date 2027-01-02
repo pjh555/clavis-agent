@@ -114,6 +114,12 @@ fn project_attempts(value: &mut Value, history: Vec<Value>) {
     value["attempts"] = Value::Array(history);
 }
 
+enum Revision<'a> {
+    Worker(Option<&'a [Option<usize>]>),
+    Replace(&'a [Option<usize>]),
+    Rollback(&'a std::collections::HashSet<usize>),
+}
+
 impl Store {
     pub(crate) fn next_team_wake(&self) -> Result<Option<(String, i64)>> {
         Ok(self
@@ -231,7 +237,16 @@ impl Store {
         request: &Value,
         mapping: Option<&[Option<usize>]>,
     ) -> Result<()> {
-        self.remap_team(team, epoch, request, mapping, false)
+        self.remap_team(team, epoch, request, Revision::Worker(mapping))
+    }
+    pub(crate) fn rollback_branch(
+        &self,
+        team: &str,
+        epoch: i64,
+        graph: &Value,
+        reset: &std::collections::HashSet<usize>,
+    ) -> Result<()> {
+        self.remap_team(team, epoch, graph, Revision::Rollback(reset))
     }
     pub(crate) fn replace_paused(
         &self,
@@ -240,16 +255,16 @@ impl Store {
         request: &Value,
         mapping: &[Option<usize>],
     ) -> Result<()> {
-        self.remap_team(team, epoch, request, Some(mapping), true)
+        self.remap_team(team, epoch, request, Revision::Replace(mapping))
     }
     fn remap_team(
         &self,
         team: &str,
         epoch: i64,
         request: &Value,
-        mapping: Option<&[Option<usize>]>,
-        paused: bool,
+        revision: Revision<'_>,
     ) -> Result<()> {
+        let paused = !matches!(revision, Revision::Worker(_));
         let raw = request.to_string();
         ensure!(raw.len() <= 512 * 1024, "team request exceeds 512 KiB");
         self.write(|tx| {
@@ -262,8 +277,18 @@ impl Store {
                 )? == 1,
                 "inactive team revision"
             );
-            let Some(mapping) = mapping else {
-                return Ok(());
+            let mapping=match revision {
+                Revision::Worker(None)=>return Ok(()),
+                Revision::Worker(Some(map))|Revision::Replace(map)=>map,
+                Revision::Rollback(reset)=>{
+                    for i in reset {
+                        ensure!(tx.execute("UPDATE team_nodes SET status='pending',task_id=NULL,sid=NULL,result=NULL
+                            WHERE team_id=? AND idx=? AND status IN ('pending','succeeded')
+                            AND NOT EXISTS (SELECT 1 FROM ops WHERE task=team_nodes.task_id)",
+                            params![team,i])?==1,"cannot roll back active or effectful node");
+                    }
+                    return Ok(());
+                }
             };
             ensure!(
                 request["jobs"]

@@ -32,6 +32,7 @@ pub struct Runtime {
     pub shutdown: CancellationToken,
     pub(crate) realtime: Semaphore,
     pub(crate) asr_pool: crate::realtime::ResidentPool,
+    pub(crate) team_workers: Semaphore,
     pub(crate) team_planners: Semaphore,
     pub(crate) encoder: Option<Arc<crate::memory::Encoder>>,
     pub(crate) memory_searches: Semaphore,
@@ -77,23 +78,44 @@ impl Runtime {
         let local = Local::new(root.to_owned(), &cfg)?;
         let web = Web::from_config(&cfg)?;
         let tools = ToolRouter::new(&local, &web, native)?;
+        let workers = cfg
+            .get("team_workers")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| (1..=16).contains(n))
+                    .context("invalid team_workers")
+            })
+            .transpose()?
+            .unwrap_or(16);
+        let models = Models::from_config(&cfg)?;
         Ok(Arc::new(Self {
             db,
             _instance: instance,
             skills: crate::skills::Skills::new(root, &cfg)?,
-            models: Models::from_config(&cfg)?,
+            team_workers: Semaphore::new(workers as usize),
             reviewer: cfg
                 .get("reviewer")
                 .filter(|v| v["enabled"] != false)
                 .map(|v| -> Result<_> {
-                    let models = Models::from_config(v)?;
+                    let judges = Models::from_config(v)?;
                     ensure!(
-                        models.status()["configured"] == true,
+                        v.get("require_distinct").is_none_or(Value::is_boolean),
+                        "invalid reviewer isolation setting"
+                    );
+                    if v["require_distinct"] == true {
+                        ensure!(
+                            model_override.is_none() && judges.distinct_from(&models),
+                            "review model must differ from every worker"
+                        );
+                    }
+                    ensure!(
+                        judges.status()["configured"] == true,
                         "reviewer requires a dedicated provider"
                     );
-                    Ok(models)
+                    Ok(judges)
                 })
                 .transpose()?,
+            models,
             web,
             monitor: Default::default(),
             local,

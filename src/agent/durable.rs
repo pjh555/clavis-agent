@@ -21,9 +21,14 @@ pub(super) struct Run {
     parent: Scope,
     control: Control,
     terminal: &'static str,
+    learn: bool,
 }
 
 impl Run {
+    pub(super) async fn paused(&self) {
+        self.control.pause.cancelled().await;
+    }
+
     pub(super) fn pausing(&self) -> bool {
         self.control.pause.is_cancelled()
     }
@@ -189,7 +194,14 @@ impl Drop for Run {
             tracing::warn!(%error, team = %self.team, "failed to settle team");
         }
         registry.remove(&self.team);
+        drop(registry);
         self.rt.teams.changed.notify_one();
+        if self.learn
+            && self.terminal == "succeeded"
+            && experience::remember(&self.rt, &self.team, &json!({"action":"distill"})).is_err()
+        {
+            tracing::warn!(team=%self.team,"lesson not persisted");
+        }
     }
 }
 
@@ -270,6 +282,7 @@ pub(super) fn launch(
         parent: graph.parent.clone(),
         control,
         terminal: "interrupted",
+        learn: !graph.learn_fields.is_empty(),
     };
     drop(live);
     tokio::spawn(async move {

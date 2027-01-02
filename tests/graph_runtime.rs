@@ -161,3 +161,107 @@ async fn concurrent_roots_block_join_when_both_attempts_miss_contract() -> Resul
     assert!(h.team_memory(id, json!({"action":"archive"})).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn late_contract_rolls_back_only_descendants_then_learns_verified_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let model = Arc::new(move |r: ModelRequest| {
+        let s = r.messages[1]["content"].as_str().unwrap();
+        let mut trace = log.lock().unwrap();
+        let answer = if s.starts_with("count") && trace.is_empty() {
+            "41"
+        } else if s.starts_with("lesson") {
+            r#"{"limit":42,"discard":"draft"}"#
+        } else {
+            "42"
+        };
+        trace.push(s.to_string());
+        async move { Ok(json!({"role":"assistant","content":answer})) }
+    });
+    let h = Harness::open(
+        dir.path().join("state"),
+        json!({"team_workers":1}),
+        vec![],
+        Some(model),
+    )?;
+    let a = h
+        .submit_team(json!({"goal":"audit","yield_after_waves":2,"subagents":[
+            {"id":"root","task":"count"},{"id":"keep","task":"keep"},
+            {"id":"derived","task":"derived","depends_on":["root"]},
+            {"id":"finish","task":"end","depends_on":["derived"]}
+        ]}))
+        .await?;
+    let id = a["team_id"].as_str().unwrap();
+    let before = settled(&h, id).await?;
+    let patch = json!({"generation":before["generation"],"recheck":{"root":42}});
+    let reset = h.revise_team(id, patch.clone())?;
+    assert_eq!(reset["invalidated"], json!(["root", "derived", "finish"]));
+    assert!(h.revise_team(id, patch).is_err());
+    h.resume_team(id).await?;
+    let mid = settled(&h, id).await?;
+    assert_eq!(mid["status"], "paused", "{mid}");
+    h.resume_team(id).await?;
+    let r = settled(&h, id).await?;
+    assert_eq!(r["status"], "succeeded", "{r}");
+    assert_eq!(r["results"][1]["task_id"], before["results"][1]["task_id"]);
+    assert_ne!(r["results"][2]["task_id"], before["results"][2]["task_id"]);
+    assert_eq!(calls.lock().unwrap().len(), 6);
+    let ack=h.submit_team(json!({"goal":"learn","result_id":"result","learn_fields":["limit"],"subagents":[
+        {"id":"result","task":"lesson","review":{"criteria":"data","contract_only":true,"expected_json":{"limit":42,"discard":"draft"}}}
+    ]})).await?;
+    let tid = ack["team_id"].as_str().unwrap();
+    let learned = settled(&h, tid).await?;
+    assert_eq!(learned["status"], "succeeded", "{learned}");
+    let db = rusqlite::Connection::open(dir.path().join("state/clavis-rust.sqlite3"))?;
+    let lesson: String = db.query_row(
+        "select json_extract(body,'$.value') from memory where key=?",
+        [format!("team-{tid}")],
+        |row| row.get(0),
+    )?;
+    assert_eq!(lesson, r#"{"limit":42}"#);
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_workers_limit_concurrent_graphs() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dir = tempfile::tempdir()?;
+    let active = Arc::new(AtomicUsize::new(0));
+    let high = Arc::new(AtomicUsize::new(0));
+    let peak = high.clone();
+    let h = Harness::open(
+        dir.path().join("s"),
+        json!({"team_workers":2}),
+        vec![],
+        Some(Arc::new(move |_: ModelRequest| {
+            let (n, p) = (active.clone(), peak.clone());
+            async move {
+                p.fetch_max(n.fetch_add(1, SeqCst) + 1, SeqCst);
+                sleep(Duration::from_millis(25)).await;
+                n.fetch_sub(1, SeqCst);
+                Ok(json!({"role":"assistant","content":"ok"}))
+            }
+        })),
+    )?;
+    let req =
+        json!({"goal":"parallel","subagents":[{"task":"one"},{"task":"two"},{"task":"three"}]});
+    let (a, b) = tokio::try_join!(h.subagents(req.clone()), h.subagents(req))?;
+    assert_eq!(a["ok"], true);
+    assert_eq!(b["ok"], true);
+    assert_eq!(high.load(SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn distinct_reviewer_must_not_share_a_worker_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let settings = |name: &str| json!({"model":name,"base_url":"http://127.0.0.1:18901/v1"});
+    let mut cfg = json!({"models":{"providers":[settings("primary"),settings("other")]},"reviewer":settings("other")});
+    cfg["reviewer"]["require_distinct"] = json!(true);
+    assert!(Harness::open(dir.path().join("state"), cfg.clone(), vec![], None).is_err());
+    cfg["reviewer"]["model"] = json!("third");
+    Harness::open(dir.path().join("state"), cfg, vec![], None)?;
+    Ok(())
+}

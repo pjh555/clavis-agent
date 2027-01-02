@@ -245,6 +245,22 @@ async fn execute(
     review: Option<review::Policy>,
 ) -> (usize, Value) {
     let outcome: Result<Value> = async {
+        // FIFO across graphs. Waiting consumes neither a thread slot nor a task ID.
+        let paused = async {
+            if let Some(run) = owner {
+                run.paused().await
+            } else {
+                std::future::pending::<()>().await
+            }
+        };
+        let _slot = tokio::select! {
+            biased;
+            _ = paused => return Ok(Value::Null),
+            _ = rt.shutdown.cancelled() => anyhow::bail!("team stopping"),
+            _ = async {if let Some(at)=deadline {tokio::time::sleep_until(at).await}}, if deadline.is_some() =>
+                return Ok(json!({"ok":false,"status":"skipped","error_code":"team_deadline"})),
+            slot = rt.team_workers.acquire() => slot?,
+        };
         if let Some(policy) = review {
             return owner
                 .context("review requires a background team")?
@@ -345,6 +361,8 @@ struct Graph {
     auto_continue: Option<Continuation>,
     timeout: Option<Duration>,
     selected: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    learn_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decomposition: Option<auto::Decomposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,7 +439,25 @@ fn compile(rt: &App, b: &Value) -> Result<Graph> {
         })
         .transpose()?;
 
+    let learn_fields: Vec<String> =
+        serde_json::from_value(b.get("learn_fields").cloned().unwrap_or(json!([])))?;
+    if !learn_fields.is_empty() {
+        let job = &jobs[selected.context("learning requires a selected result")?];
+        ensure!(
+            learn_fields.len() <= 8
+                && learn_fields.iter().all(|k| valid_key(k))
+                && job
+                    .review
+                    .as_ref()
+                    .is_some_and(|policy| policy.independent(rt))
+                && job.request["discussion_only"] == true
+                && job.request["agent_id"] == parent.agent
+                && rt.config["memory"]["enabled"] != false,
+            "learning requires reviewed same-owner discussion"
+        );
+    }
     Ok(Graph {
+        learn_fields,
         goal: text(b, "goal").to_owned(),
         parent,
         jobs,
